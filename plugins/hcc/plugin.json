@@ -1,0 +1,241 @@
+{
+  "name": "hcc",
+  "version": "0.1.0",
+  "description": "HCC Research Analysis Tools for HCC pathological grading research and auxiliary analysis.",
+  "capabilities": [
+    "hcc-research-analysis",
+    "hcc-feature-completeness",
+    "hcc-random-forest",
+    "hcc-shap"
+  ],
+  "triggers": [
+    "hcc",
+    "hcc analysis",
+    "pathological grade"
+  ],
+  "permissions": [
+    "workspace_read"
+  ],
+  "load_level": "L3",
+  "entrypoint": "hcc_plugin:create_plugin",
+  "tools": [
+    {
+      "name": "hcc_check_feature_completeness",
+      "description": "Check synthetic or de-identified HCC feature completeness and value validity only; does not predict, provide clinical conclusions, run explanation tools, write memory, or call analysis backends.",
+      "approval_action": null,
+      "risk_level": "low",
+      "target_path_argument": null,
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "features"
+        ],
+        "properties": {
+          "features": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "tumor_size_cm": {
+                "type": "number"
+              },
+              "afp_ng_ml": {
+                "type": "number"
+              },
+              "alt_u_l": {
+                "type": "number"
+              },
+              "ast_u_l": {
+                "type": "number"
+              },
+              "bilirubin_umol_l": {
+                "type": "number"
+              },
+              "albumin_g_l": {
+                "type": "number"
+              },
+              "platelet_10e9_l": {
+                "type": "number"
+              },
+              "portal_vein_invasion": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "integer",
+                    "enum": [
+                      0,
+                      1
+                    ]
+                  }
+                ]
+              },
+              "radiomics_entropy": {
+                "type": "number"
+              },
+              "radiomics_glcm_contrast": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "hcc_predict_pathological_grade",
+      "description": "Run a bound, trusted HCC Random Forest artifact for synthetic or de-identified research and auxiliary analysis only; this is not a clinical diagnosis or treatment recommendation.",
+      "approval_action": null,
+      "risk_level": "medium",
+      "target_path_argument": null,
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "features"
+        ],
+        "properties": {
+          "features": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "tumor_size_cm",
+              "afp_ng_ml",
+              "alt_u_l",
+              "ast_u_l",
+              "bilirubin_umol_l",
+              "albumin_g_l",
+              "platelet_10e9_l",
+              "portal_vein_invasion",
+              "radiomics_entropy",
+              "radiomics_glcm_contrast"
+            ],
+            "properties": {
+              "tumor_size_cm": {
+                "type": "number"
+              },
+              "afp_ng_ml": {
+                "type": "number"
+              },
+              "alt_u_l": {
+                "type": "number"
+              },
+              "ast_u_l": {
+                "type": "number"
+              },
+              "bilirubin_umol_l": {
+                "type": "number"
+              },
+              "albumin_g_l": {
+                "type": "number"
+              },
+              "platelet_10e9_l": {
+                "type": "number"
+              },
+              "portal_vein_invasion": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "integer",
+                    "enum": [
+                      0,
+                      1
+                    ]
+                  }
+                ]
+              },
+              "radiomics_entropy": {
+                "type": "number"
+              },
+              "radiomics_glcm_contrast": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "hcc_explain_prediction_with_shap",
+      "description": "Explain a previously verified HCC Random Forest prediction with deterministic SHAP values from the same validated artifact and feature input; for research and auxiliary analysis only, not a clinical diagnosis.",
+      "approval_action": null,
+      "risk_level": "medium",
+      "target_path_argument": null,
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "features",
+          "prediction"
+        ],
+        "properties": {
+          "features": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "tumor_size_cm",
+              "afp_ng_ml",
+              "alt_u_l",
+              "ast_u_l",
+              "bilirubin_umol_l",
+              "albumin_g_l",
+              "platelet_10e9_l",
+              "portal_vein_invasion",
+              "radiomics_entropy",
+              "radiomics_glcm_contrast"
+            ],
+            "properties": {
+              "tumor_size_cm": {
+                "type": "number"
+              },
+              "afp_ng_ml": {
+                "type": "number"
+              },
+              "alt_u_l": {
+                "type": "number"
+              },
+              "ast_u_l": {
+                "type": "number"
+              },
+              "bilirubin_umol_l": {
+                "type": "number"
+              },
+              "albumin_g_l": {
+                "type": "number"
+              },
+              "platelet_10e9_l": {
+                "type": "number"
+              },
+              "portal_vein_invasion": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "integer",
+                    "enum": [
+                      0,
+                      1
+                    ]
+                  }
+                ]
+              },
+              "radiomics_entropy": {
+                "type": "number"
+              },
+              "radiomics_glcm_contrast": {
+                "type": "number"
+              }
+            }
+          },
+          "prediction": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    }
+  ]
+}
