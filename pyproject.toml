@@ -19,6 +19,17 @@ deepagents = [
   "langgraph",
 ]
 dev = []
+hcc-ml = [
+  "joblib",
+  "numpy",
+  "scikit-learn",
+]
+hcc-shap = [
+  "joblib",
+  "numpy",
+  "scikit-learn",
+  "shap",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
