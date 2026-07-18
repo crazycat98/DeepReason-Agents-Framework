@@ -638,13 +638,28 @@ class MultiAgentWebTests(unittest.TestCase):
         self.assertIn("High entropy alloy strength evidence", references[0]["summary"])
 
     def test_status_exposes_running_agent_and_workflow_while_chat_is_in_flight(self):
+        repo_ledger = Path("evidence/ledger.jsonl")
+        ledger_before = repo_ledger.read_bytes() if repo_ledger.exists() else None
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        root = Path(workspace.name)
+        (root / "agent.yaml").write_text(
+            Path("agent.yaml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        knowledge = root / "knowledge"
+        knowledge.mkdir()
+        (knowledge / "rag.md").write_text(
+            "RAG best practices require grounded retrieval, evidence tracing, and source-aware synthesis.",
+            encoding="utf-8",
+        )
         release_event = threading.Event()
         client = BlockingFinalAnswerDeepSeekClient(release_event=release_event)
         server = create_server(
             host="127.0.0.1",
             port=0,
-            config_path="agent.yaml",
-            workspace_root=".",
+            config_path=root / "agent.yaml",
+            workspace_root=root,
             llm_client_factory=lambda _config: client,
         )
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -690,6 +705,17 @@ class MultiAgentWebTests(unittest.TestCase):
             server.shutdown()
             thread.join(timeout=5)
             server.server_close()
+        temp_ledger = root / "evidence" / "ledger.jsonl"
+        self.assertTrue(temp_ledger.exists())
+        self.assertTrue(temp_ledger.resolve().is_relative_to(root.resolve()))
+        if ledger_before is None:
+            self.assertFalse(repo_ledger.exists())
+        else:
+            self.assertEqual(
+                repo_ledger.read_bytes(),
+                ledger_before,
+                "repository evidence ledger must not be modified by this test",
+            )
 
     def test_short_term_memory_is_injected_into_next_deepseek_prompt(self):
         workspace = tempfile.TemporaryDirectory()
