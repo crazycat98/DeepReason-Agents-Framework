@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable
@@ -21,6 +22,7 @@ from reasoning_agent_template.models import (
     utc_now,
 )
 from reasoning_agent_template.risk import classify_evidence_requirement
+from reasoning_agent_template.runtime import RuntimeTool
 from reasoning_agent_template.workflow_spec import (
     BUILTIN_STAGE_HANDLERS,
     WorkflowNodeSpec,
@@ -90,10 +92,14 @@ class TemplateCoordinator:
         config: AgentConfig,
         workspace_root: Path,
         event_callback: Callable[[AgentState, dict[str, Any]], None] | None = None,
+        tool_resolver: Callable[[str], RuntimeTool] | None = None,
+        plugin_tool_payload_builder: Callable[[WorkflowNodeSpec, AgentState], dict[str, Any]] | None = None,
     ):
         self.config = config
         self.workspace_root = Path(workspace_root)
         self.event_callback = event_callback
+        self.tool_resolver = tool_resolver
+        self.plugin_tool_payload_builder = plugin_tool_payload_builder
         self.ledger = EvidenceLedger(self.workspace_root / "evidence" / "ledger.jsonl")
         self.gate_policy = GatePolicy(
             workspace_root=self.workspace_root,
@@ -160,7 +166,152 @@ class TemplateCoordinator:
 
     def _plugin_tool_node(self, node: WorkflowNodeSpec, state: AgentState) -> None:
         state.action_results.append(f"plugin_tool node {node.id} requested handler {node.handler}")
-        state.verification_notes.append(f"plugin_tool node {node.id} has no local executor")
+        tool_name = str(node.handler or "").strip()
+        if not tool_name:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code="missing_handler",
+                message="plugin_tool node must declare a handler",
+            )
+            return
+        if self.tool_resolver is None:
+            state.verification_notes.append(f"plugin_tool node {node.id} has no local executor")
+            return
+        try:
+            tool = self.tool_resolver(tool_name)
+        except Exception as exc:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=_error_code(exc),
+                message=f"tool resolver failed: {_safe_error_message(exc)}",
+            )
+            return
+        if not _is_runtime_tool_like(tool):
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code="invalid_tool",
+                message="tool resolver returned an object without the RuntimeTool interface",
+            )
+            return
+        if tool.name != tool_name:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code="tool_name_mismatch",
+                message=f"resolved tool name {tool.name!r} does not match handler",
+            )
+            return
+
+        risk_raw = getattr(tool, "risk_level", None)
+        risk_level = str(risk_raw).strip().lower() if isinstance(risk_raw, str) else ""
+        if risk_level != "low":
+            self._record_plugin_tool_not_executed(
+                node,
+                state,
+                tool_name=tool_name,
+                code="approval_not_implemented",
+                message=(
+                    f"plugin_tool risk_level={risk_level!r} requires a later "
+                    "approval/interruption mechanism"
+                ),
+            )
+            return
+        if self.plugin_tool_payload_builder is None:
+            self._record_plugin_tool_not_executed(
+                node,
+                state,
+                tool_name=tool_name,
+                code="missing_payload_builder",
+                message="plugin_tool payload builder is required before executing a tool",
+            )
+            return
+        try:
+            payload = self.plugin_tool_payload_builder(node, state)
+        except Exception as exc:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=_error_code(exc),
+                message=f"payload builder failed: {_safe_error_message(exc)}",
+            )
+            return
+        if not isinstance(payload, dict):
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code="invalid_payload",
+                message="plugin_tool payload builder must return a dict",
+            )
+            return
+
+        payload_copy = deepcopy(payload)
+        try:
+            output = tool.action(payload_copy)
+        except Exception as exc:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=_error_code(exc),
+                message=f"tool action failed: {_safe_error_message(exc)}",
+            )
+            return
+        try:
+            result = _safe_json_dumps(_redact_tool_trace_value(output))
+        except TypeError as exc:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code="unserializable_tool_result",
+                message=f"tool returned a non-JSON-serializable result: {_safe_error_message(exc)}",
+            )
+            return
+        state.action_results.append(
+            f"plugin_tool node {node.id} tool {tool_name} completed result {result}"
+        )
+        state.verification_notes.append(f"plugin_tool node {node.id} completed tool {tool_name}")
+
+    def _record_plugin_tool_not_executed(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        tool_name: str,
+        code: str,
+        message: str,
+    ) -> None:
+        summary = _safe_error_message(message)
+        state.action_results.append(
+            f"plugin_tool node {node.id} tool {tool_name} not_executed code={code} message={summary}"
+        )
+        state.verification_notes.append(
+            f"plugin_tool node {node.id} not executed: {code}: {summary}"
+        )
+
+    def _record_plugin_tool_failure(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        tool_name: str,
+        code: str,
+        message: str,
+    ) -> None:
+        summary = _safe_error_message(message)
+        state.action_results.append(
+            f"plugin_tool node {node.id} tool {tool_name} failed code={code} message={summary}"
+        )
+        state.verification_notes.append(f"plugin_tool node {node.id} failed: {code}: {summary}")
 
     def _intake(self, state: AgentState) -> None:
         if state.routing_decision:
@@ -882,6 +1033,79 @@ def _string_list(value: object) -> list[str]:
 def _source_list(value: object) -> list[str]:
     allowed = {"rag", "web", "papers", "user_experience"}
     return [item for item in _string_list(value) if item in allowed]
+
+
+def _is_runtime_tool_like(value: Any) -> bool:
+    return (
+        isinstance(getattr(value, "name", None), str)
+        and callable(getattr(value, "action", None))
+        and hasattr(value, "risk_level")
+    )
+
+
+def _error_code(exc: Exception) -> str:
+    code = getattr(exc, "code", exc.__class__.__name__)
+    return str(code or exc.__class__.__name__)
+
+
+def _safe_error_message(value: Any, *, limit: int = 240) -> str:
+    text = _redact_sensitive_text(" ".join(str(value).split()))
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _safe_json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _redact_tool_trace_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            text_key = str(key)
+            if _should_redact_tool_trace_key(text_key):
+                redacted[text_key] = "<redacted>"
+            else:
+                redacted[text_key] = _redact_tool_trace_value(item)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_tool_trace_value(item) for item in value]
+    if isinstance(value, str):
+        return _redact_sensitive_text(value)
+    return value
+
+
+def _should_redact_tool_trace_key(key: str) -> bool:
+    normalized = key.lower()
+    sensitive_names = {
+        "payload",
+        "input",
+        "inputs",
+        "features",
+        "case",
+        "case_input",
+        "model",
+        "binary",
+        "artifact_bytes",
+        "path",
+        "root",
+        "artifact",
+        "manifest",
+        "patient",
+        "manifest_path",
+        "artifact_path",
+        "trusted_root",
+        "workspace_root",
+    }
+    return normalized in sensitive_names or any(
+        marker in normalized
+        for marker in ("path", "root", "artifact", "manifest", "patient", "case")
+    )
+
+
+def _redact_sensitive_text(value: str) -> str:
+    return re.sub(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/][^\s'\"]+|\\\\[^\s'\"]+)", "<redacted>", value)
 
 
 def _normalized_strictness(value: str) -> str:
