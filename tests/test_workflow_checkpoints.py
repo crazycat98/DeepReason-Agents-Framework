@@ -1,0 +1,626 @@
+import json
+import tempfile
+import threading
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from reasoning_agent_template.workflow_checkpoints import (
+    CHECKPOINT_DIRECTORY_NAME,
+    DEFAULT_MAX_CHECKPOINT_BYTES,
+    ApprovalDecisionRecord,
+    ExecutionClaim,
+    PendingApprovalRecord,
+    WorkflowCheckpoint,
+    WorkflowCheckpointError,
+    WorkflowCheckpointStore,
+    canonical_json_bytes,
+    canonical_json_sha256,
+    compute_workspace_fingerprint,
+    compute_workflow_spec_hash,
+    new_checkpoint_id,
+    validate_checkpoint_transition,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ZERO_HASH = "0" * 64
+ONE_HASH = "1" * 64
+TWO_HASH = "2" * 64
+T0 = "2026-01-01T00:00:00Z"
+T1 = "2026-01-01T00:00:01Z"
+T2 = "2026-01-01T00:00:02Z"
+T3 = "2026-01-01T00:00:03Z"
+
+
+class WorkflowCheckpointTests(unittest.TestCase):
+    def test_checkpoint_round_trip(self):
+        checkpoint = _checkpoint()
+        restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
+        self.assertEqual(restored, checkpoint)
+        self.assertEqual(restored.to_dict(), checkpoint.to_dict())
+
+    def test_pending_approval_round_trip(self):
+        record = _pending_record()
+        restored = PendingApprovalRecord.from_dict(json.loads(json.dumps(record.to_dict(), sort_keys=True)))
+        self.assertEqual(restored, record)
+
+    def test_approval_decision_round_trip(self):
+        record = _decision_record("approved")
+        restored = ApprovalDecisionRecord.from_dict(json.loads(json.dumps(record.to_dict(), sort_keys=True)))
+        self.assertEqual(restored, record)
+
+    def test_execution_claim_round_trip(self):
+        record = _claim_record("claimed")
+        restored = ExecutionClaim.from_dict(json.loads(json.dumps(record.to_dict(), sort_keys=True)))
+        self.assertEqual(restored, record)
+
+    def test_unknown_checkpoint_field_rejected(self):
+        data = _checkpoint().to_dict()
+        data["extra"] = True
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            WorkflowCheckpoint.from_dict(data)
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_invalid")
+
+    def test_unknown_nested_field_rejected(self):
+        data = _checkpoint(
+            status="pending_approval",
+            pending_node_id="node-1",
+            pending_approval=_pending_record(node_id="node-1"),
+        ).to_dict()
+        data["pending_approval"]["extra"] = "nope"
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            WorkflowCheckpoint.from_dict(data)
+        self.assertEqual(ctx.exception.field, "pending_approval")
+
+    def test_unsupported_version_rejected(self):
+        data = _checkpoint().to_dict()
+        data["checkpoint_version"] = 2
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            WorkflowCheckpoint.from_dict(data)
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_version_unsupported")
+
+    def test_invalid_status_rejected(self):
+        data = _checkpoint().to_dict()
+        data["status"] = "paused"
+        with self.assertRaises(WorkflowCheckpointError):
+            WorkflowCheckpoint.from_dict(data)
+
+    def test_invalid_identifier_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(checkpoint_id="../escape")
+
+    def test_path_separator_identifier_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(workflow_run_id="bad/run")
+
+    def test_invalid_hash_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(workspace_fingerprint="abc")
+
+    def test_naive_timestamp_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(created_at="2026-01-01T00:00:00")
+
+    def test_invalid_timestamp_order_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(created_at=T1, updated_at=T0)
+
+    def test_bool_rejected_for_revision(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(revision=True)
+
+    def test_bool_rejected_for_node_index(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(next_node_index=True)
+
+    def test_duplicate_completed_node_ids_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(completed_node_ids=["node-1", "node-1"])
+
+    def test_pending_status_requires_pending_record(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(status="pending_approval", pending_node_id="node-1")
+
+    def test_executing_status_requires_claim(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(status="executing_tool", pending_node_id="node-1", approval_decision=_decision_record("approved"))
+
+    def test_completed_status_rejects_active_claim(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(
+                status="completed",
+                pending_node_id="node-1",
+                approval_decision=_decision_record("approved"),
+                execution_claim=_claim_record("claimed"),
+            )
+
+    def test_failed_status_requires_error_code(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(status="failed")
+
+    def test_payload_field_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(action_results=[{"payload": {"value": "secret"}}])
+
+    def test_nested_raw_input_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(stage_events=[{"outer": {"raw_input": "secret"}}])
+
+    def test_input_echo_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(action_results=[{"meta": {"input_echo": "secret"}}])
+
+    def test_features_value_field_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(stage_events=[{"details": {"features": {"a": 1}}}])
+
+    def test_prediction_field_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(stage_events=[{"prediction": {"label": "high"}}])
+
+    def test_model_path_field_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(stage_events=[{"trace": {"model_path": r"C:\tmp\model.joblib"}}])
+
+    def test_payload_hash_allowed(self):
+        checkpoint = _checkpoint(action_results=[{"payload_hash": ZERO_HASH, "status": "ok"}])
+        self.assertEqual(checkpoint.action_results[0]["payload_hash"], ZERO_HASH)
+
+    def test_payload_summary_allowed(self):
+        record = _pending_record(
+            payload_summary={
+                "type": "object",
+                "key_count": 2,
+                "top_level_keys": ["payload_hash", "value"],
+                "missing_features": ["afp_ng_ml"],
+                "features_used": ["tumor_size_cm"],
+                "model_name": "hcc_pathological_grade_rf",
+                "model_version": "1",
+                "artifact_id": "artifact-1",
+                "prediction_status": "pending",
+            }
+        )
+        self.assertEqual(record.to_dict()["payload_summary"]["key_count"], 2)
+
+    def test_missing_features_allowed(self):
+        record = _pending_record(payload_summary={"type": "object", "key_count": 0, "top_level_keys": [], "missing_features": []})
+        self.assertEqual(record.payload_summary["missing_features"], [])
+
+    def test_features_used_allowed(self):
+        record = _pending_record(payload_summary={"type": "object", "key_count": 1, "top_level_keys": ["features_used"], "features_used": ["tumor_size_cm"]})
+        self.assertEqual(record.payload_summary["features_used"], ["tumor_size_cm"])
+
+    def test_canonical_hash_is_key_order_stable(self):
+        left = {"b": 2, "a": 1}
+        right = {"a": 1, "b": 2}
+        self.assertEqual(canonical_json_sha256(left), canonical_json_sha256(right))
+        self.assertEqual(compute_workflow_spec_hash(left), compute_workflow_spec_hash(right))
+
+    def test_canonical_hash_changes_on_value_change(self):
+        self.assertNotEqual(canonical_json_sha256({"a": 1}), canonical_json_sha256({"a": 2}))
+
+    def test_workflow_spec_hash_is_stable(self):
+        spec = {"name": "workflow", "nodes": [{"id": "start"}], "version": "1.0"}
+        self.assertEqual(compute_workflow_spec_hash(spec), compute_workflow_spec_hash(json.loads(json.dumps(spec))))
+
+    def test_workflow_spec_hash_changes_on_spec_change(self):
+        base = {"name": "workflow", "nodes": [{"id": "start"}], "version": "1.0"}
+        changed = {"name": "workflow", "nodes": [{"id": "start", "handler": "different"}], "version": "1.0"}
+        self.assertNotEqual(compute_workflow_spec_hash(base), compute_workflow_spec_hash(changed))
+
+    def test_non_finite_json_rejected(self):
+        with self.assertRaises(ValueError):
+            canonical_json_bytes({"value": float("nan")})
+
+    def test_custom_object_rejected(self):
+        with self.assertRaises(TypeError):
+            canonical_json_bytes({"value": object()})
+
+    def test_valid_state_transitions(self):
+        for previous, next_status in [
+            ("created", "running"),
+            ("running", "pending_approval"),
+            ("running", "failed"),
+            ("running", "cancelled"),
+            ("pending_approval", "approved"),
+            ("pending_approval", "denied"),
+            ("pending_approval", "cancelled"),
+            ("approved", "executing_tool"),
+            ("approved", "failed"),
+            ("executing_tool", "completed"),
+            ("executing_tool", "failed"),
+            ("executing_tool", "pending_approval"),
+        ]:
+            validate_checkpoint_transition(previous, next_status)
+
+    def test_invalid_state_transition_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            validate_checkpoint_transition("created", "completed")
+
+    def test_terminal_state_transition_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            validate_checkpoint_transition("completed", "running")
+
+    def test_store_constructor_creates_no_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            self.assertFalse((root / CHECKPOINT_DIRECTORY_NAME).exists())
+            self.assertEqual(store.workspace_root, root.resolve())
+
+    def test_create_persists_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WorkflowCheckpointStore(Path(tmp))
+            checkpoint = _checkpoint(workspace_root=Path(tmp))
+            persisted = store.create(checkpoint)
+            loaded = store.load(checkpoint.checkpoint_id)
+            self.assertTrue((Path(tmp) / CHECKPOINT_DIRECTORY_NAME).exists())
+
+        self.assertEqual(persisted.revision, 1)
+        self.assertEqual(loaded, persisted)
+
+    def test_create_returns_revision_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WorkflowCheckpointStore(Path(tmp))
+            persisted = store.create(_checkpoint(workspace_root=Path(tmp)))
+        self.assertEqual(persisted.revision, 1)
+
+    def test_create_does_not_mutate_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = _checkpoint(workspace_root=root)
+            before = checkpoint.to_dict()
+            store.create(checkpoint)
+            self.assertEqual(checkpoint.to_dict(), before)
+
+    def test_duplicate_create_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = _checkpoint(workspace_root=root)
+            store.create(checkpoint)
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store.create(checkpoint)
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_revision_conflict")
+
+    def test_load_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = _checkpoint(
+                workspace_root=root,
+                status="pending_approval",
+                pending_node_id="node-1",
+                pending_approval=_pending_record(workflow_run_id="workflow_run_1", node_id="node-1"),
+            )
+            store.create(replace(checkpoint, status="created", pending_approval=None, pending_node_id=None, approval_decision=None, execution_claim=None))
+            running = store.save(replace(checkpoint, revision=1, status="running", pending_approval=None, pending_node_id=None, approval_decision=None, execution_claim=None), expected_revision=1)
+            saved = store.save(
+                replace(
+                    running,
+                    revision=2,
+                    status="pending_approval",
+                    pending_node_id="node-1",
+                    pending_approval=_pending_record(workflow_run_id="workflow_run_1", node_id="node-1"),
+                ),
+                expected_revision=2,
+            )
+            loaded = store.load(checkpoint.checkpoint_id)
+
+        self.assertEqual(saved, loaded)
+        self.assertIsInstance(loaded.pending_approval, PendingApprovalRecord)
+
+    def test_missing_checkpoint_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WorkflowCheckpointStore(Path(tmp))
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store.load("missing")
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_not_found")
+
+    def test_save_increments_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = store.create(_checkpoint(workspace_root=root))
+            saved = store.save(replace(checkpoint, revision=1, status="running"), expected_revision=1)
+        self.assertEqual(saved.revision, 2)
+        self.assertEqual(saved.status, "running")
+
+    def test_save_does_not_mutate_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = store.create(_checkpoint(workspace_root=root))
+            candidate = replace(checkpoint, revision=1, status="running")
+            before = candidate.to_dict()
+            store.save(candidate, expected_revision=1)
+            self.assertEqual(candidate.to_dict(), before)
+
+    def test_stale_revision_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = store.create(_checkpoint(workspace_root=root))
+            candidate = replace(checkpoint, revision=1, status="running")
+            store.save(candidate, expected_revision=1)
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store.save(candidate, expected_revision=1)
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_revision_conflict")
+
+    def test_workflow_run_id_change_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = store.create(_checkpoint(workspace_root=root))
+            candidate = replace(checkpoint, revision=1, status="running", workflow_run_id="workflow_run_other")
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store.save(candidate, expected_revision=1)
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_revision_conflict")
+
+    def test_spec_hash_change_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = store.create(_checkpoint(workspace_root=root))
+            candidate = replace(checkpoint, revision=1, status="running", workflow_spec_hash=TWO_HASH)
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store.save(candidate, expected_revision=1)
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_revision_conflict")
+
+    def test_workspace_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+            root_a = Path(tmp_a)
+            root_b = Path(tmp_b)
+            store_a = WorkflowCheckpointStore(root_a)
+            store_b = WorkflowCheckpointStore(root_b)
+            checkpoint = _checkpoint(workspace_root=root_a)
+            path = store_b._checkpoint_path(checkpoint.checkpoint_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(replace(checkpoint, workspace_fingerprint=store_a.workspace_fingerprint).to_dict(), sort_keys=True), encoding="utf-8")
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store_b.load(checkpoint.checkpoint_id)
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_workspace_mismatch")
+
+    def test_corrupt_json_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WorkflowCheckpointStore(Path(tmp))
+            path = store._checkpoint_path("chk_corrupt")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{not-json", encoding="utf-8")
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store.load("chk_corrupt")
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_corrupt")
+
+    def test_oversized_file_rejected_before_json_parse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WorkflowCheckpointStore(Path(tmp), max_checkpoint_bytes=32)
+            path = store._checkpoint_path("chk_big")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{" + "\"x\":0," * 100 + "}", encoding="utf-8")
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store.load("chk_big")
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_too_large")
+
+    def test_oversized_write_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root, max_checkpoint_bytes=64)
+            checkpoint = _checkpoint(
+                workspace_root=root,
+                action_results=[{"kind": "summary", "value": "x" * 200}],
+            )
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store.create(checkpoint)
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_too_large")
+
+    def test_atomic_write_leaves_no_temp_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            store.create(_checkpoint(workspace_root=root))
+            temp_files = list((root / CHECKPOINT_DIRECTORY_NAME).glob("*.tmp"))
+        self.assertEqual(temp_files, [])
+
+    def test_failed_write_preserves_previous_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = store.create(_checkpoint(workspace_root=root))
+            candidate = replace(checkpoint, revision=1, status="running")
+            with patch("reasoning_agent_template.workflow_checkpoints.os.replace", side_effect=OSError("boom")):
+                with self.assertRaises(WorkflowCheckpointError) as ctx:
+                    store.save(candidate, expected_revision=1)
+            loaded = store.load(checkpoint.checkpoint_id)
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_write_failed")
+        self.assertEqual(loaded.status, "created")
+
+    def test_checkpoint_path_stays_under_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WorkflowCheckpointStore(Path(tmp))
+            path = store._checkpoint_path("chk_safe")
+            self.assertTrue(path.resolve().is_relative_to(Path(tmp).resolve()))
+
+    def test_path_traversal_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WorkflowCheckpointStore(Path(tmp))
+            with self.assertRaises(WorkflowCheckpointError):
+                store._checkpoint_path("../escape")
+
+    def test_symlink_escape_rejected_or_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            external = root / f"workflow_checkpoint_external_{new_checkpoint_id()}.json"
+            external.write_text("{}", encoding="utf-8")
+            link = store._checkpoint_path("chk_link")
+            link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                link.symlink_to(external)
+            except OSError as exc:
+                self.skipTest(f"symlink creation is unavailable: {exc}")
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store.load("chk_link")
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_symlink_escape")
+
+    def test_concurrent_stale_save_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = store.create(_checkpoint(workspace_root=root))
+            candidate = replace(checkpoint, revision=1, status="running")
+            barrier = threading.Barrier(2)
+            results: list[tuple[str, str | None]] = []
+
+            def worker():
+                try:
+                    barrier.wait()
+                    store.save(candidate, expected_revision=1)
+                    results.append(("ok", None))
+                except Exception as exc:  # noqa: BLE001
+                    results.append(("error", getattr(exc, "code", exc.__class__.__name__)))
+
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        self.assertEqual(sorted(results), [("error", "workflow_checkpoint_revision_conflict"), ("ok", None)])
+
+    def test_checkpoint_json_contains_no_workspace_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            store.create(_checkpoint(workspace_root=root))
+            text = (store._checkpoint_path("chk_1").read_text(encoding="utf-8"))
+        self.assertNotIn(str(root.resolve()), text)
+
+    def test_checkpoint_json_contains_no_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = _checkpoint(
+                workspace_root=root,
+                status="pending_approval",
+                pending_node_id="node-1",
+                pending_approval=_pending_record(workflow_run_id="workflow_run_1", node_id="node-1"),
+            )
+            store.create(replace(checkpoint, status="created", pending_approval=None, pending_node_id=None, approval_decision=None, execution_claim=None))
+            running = store.save(
+                replace(checkpoint, revision=1, status="running", pending_approval=None, pending_node_id=None),
+                expected_revision=1,
+            )
+            store.save(
+                replace(
+                    running,
+                    revision=2,
+                    status="pending_approval",
+                    pending_node_id="node-1",
+                    pending_approval=_pending_record(workflow_run_id="workflow_run_1", node_id="node-1"),
+                ),
+                expected_revision=2,
+            )
+            text = store._checkpoint_path(checkpoint.checkpoint_id).read_text(encoding="utf-8")
+        self.assertNotIn('"payload":', text)
+        self.assertNotIn('"raw_input":', text)
+
+    def test_evidence_ledger_is_unchanged(self):
+        ledger = ROOT / "evidence" / "ledger.jsonl"
+        before = ledger.read_text(encoding="utf-8") if ledger.exists() else None
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            store.create(_checkpoint(workspace_root=root))
+        after = ledger.read_text(encoding="utf-8") if ledger.exists() else None
+        self.assertEqual(before, after)
+
+
+def _checkpoint(*, workspace_root: Path | None = None, **overrides):
+    root = workspace_root or ROOT
+    data = {
+        "action_results": [],
+        "approval_decision": None,
+        "checkpoint_id": "chk_1",
+        "checkpoint_version": 1,
+        "completed_node_ids": [],
+        "created_at": T0,
+        "execution_claim": None,
+        "failed_node_id": None,
+        "last_error_code": None,
+        "last_error_message": None,
+        "next_node_index": 0,
+        "pending_approval": None,
+        "pending_node_id": None,
+        "revision": 0,
+        "stage_events": [],
+        "status": "created",
+        "updated_at": T0,
+        "verification_notes": [],
+        "workflow_run_id": "workflow_run_1",
+        "workflow_spec_hash": compute_workflow_spec_hash({"name": "workflow", "nodes": [{"id": "node-1"}], "version": "1.0"}),
+        "workspace_fingerprint": compute_workspace_fingerprint(root),
+    }
+    data.update(overrides)
+    return WorkflowCheckpoint(**data)
+
+
+def _pending_record(**overrides):
+    data = {
+        "approval_action": "execute_runtime_tool",
+        "created_at": T0,
+        "node_id": "node-1",
+        "payload_hash": ZERO_HASH,
+        "payload_summary": {"key_count": 1, "top_level_keys": ["value"], "type": "object"},
+        "request_id": "request_1",
+        "risk_level": "medium",
+        "schema_hash": ONE_HASH,
+        "status": "pending",
+        "tool_name": "demo_tool",
+        "workflow_run_id": "workflow_run_1",
+    }
+    data.update(overrides)
+    return PendingApprovalRecord(**data)
+
+
+def _decision_record(status: str, **overrides):
+    data = {
+        "approval_action": "execute_runtime_tool",
+        "checkpoint_id": "chk_1",
+        "checkpoint_revision": 1,
+        "decided_at": T1,
+        "decided_by": "reviewer" if status in {"approved", "denied"} else None,
+        "node_id": "node-1",
+        "payload_hash": ZERO_HASH,
+        "reason": "safe approval",
+        "request_id": "request_1",
+        "risk_level": "medium",
+        "schema_hash": ONE_HASH,
+        "status": status,
+        "tool_name": "demo_tool",
+        "workflow_run_id": "workflow_run_1",
+    }
+    data.update(overrides)
+    return ApprovalDecisionRecord(**data)
+
+
+def _claim_record(status: str, **overrides):
+    data = {
+        "claimed_at": T1,
+        "checkpoint_id": "chk_1",
+        "claim_revision": 1,
+        "consumed_at": T2 if status == "completed" else None,
+        "execution_id": "exec_1",
+        "lease_expires_at": T3,
+        "node_id": "node-1",
+        "result_hash": ZERO_HASH if status == "completed" else None,
+        "status": status,
+    }
+    data.update(overrides)
+    return ExecutionClaim(**data)
+
+
+if __name__ == "__main__":
+    unittest.main()
