@@ -123,6 +123,18 @@ class WorkflowCheckpointTests(unittest.TestCase):
         with self.assertRaises(WorkflowCheckpointError):
             _checkpoint(status="pending_approval", pending_node_id="node-1")
 
+    def test_pending_status_allows_pending_decision_record(self):
+        checkpoint = _checkpoint(
+            status="pending_approval",
+            pending_node_id="node-1",
+            pending_approval=_pending_record(node_id="node-1"),
+            approval_decision=_decision_record("pending", node_id="node-1"),
+        )
+
+        restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
+
+        self.assertEqual(restored.approval_decision.status, "pending")
+
     def test_executing_status_requires_claim(self):
         with self.assertRaises(WorkflowCheckpointError):
             _checkpoint(status="executing_tool", pending_node_id="node-1", approval_decision=_decision_record("approved"))
@@ -167,6 +179,11 @@ class WorkflowCheckpointTests(unittest.TestCase):
     def test_payload_hash_allowed(self):
         checkpoint = _checkpoint(action_results=[{"payload_hash": ZERO_HASH, "status": "ok"}])
         self.assertEqual(checkpoint.action_results[0]["payload_hash"], ZERO_HASH)
+
+    def test_safe_action_result_strings_round_trip(self):
+        checkpoint = _checkpoint(action_results=["plugin_tool node tool_node requested handler demo_tool"])
+        restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
+        self.assertEqual(restored.action_results, checkpoint.action_results)
 
     def test_payload_summary_allowed(self):
         record = _pending_record(
@@ -265,6 +282,21 @@ class WorkflowCheckpointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = WorkflowCheckpointStore(Path(tmp))
             persisted = store.create(_checkpoint(workspace_root=Path(tmp)))
+        self.assertEqual(persisted.revision, 1)
+
+    def test_create_allows_initial_pending_approval_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            checkpoint = _checkpoint(
+                workspace_root=root,
+                status="pending_approval",
+                pending_node_id="node-1",
+                pending_approval=_pending_record(node_id="node-1"),
+            )
+            persisted = store.create(checkpoint)
+
+        self.assertEqual(persisted.status, "pending_approval")
         self.assertEqual(persisted.revision, 1)
 
     def test_create_does_not_mutate_input(self):

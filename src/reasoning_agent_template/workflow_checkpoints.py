@@ -437,7 +437,7 @@ class WorkflowCheckpoint:
     pending_node_id: str | None = None
     completed_node_ids: list[str] = field(default_factory=list)
     failed_node_id: str | None = None
-    action_results: list[dict[str, Any]] = field(default_factory=list)
+    action_results: list[Any] = field(default_factory=list)
     verification_notes: list[str] = field(default_factory=list)
     stage_events: list[dict[str, Any]] = field(default_factory=list)
     pending_approval: PendingApprovalRecord | None = None
@@ -597,7 +597,7 @@ class WorkflowCheckpoint:
             pending_node_id=_optional_text_identifier_field(data, "pending_node_id"),
             completed_node_ids=_require_text_identifier_list_field(data, "completed_node_ids"),
             failed_node_id=_optional_text_identifier_field(data, "failed_node_id"),
-            action_results=_require_json_object_list_field(data, "action_results"),
+            action_results=_require_action_results_field(data, "action_results"),
             verification_notes=_require_string_list_field(data, "verification_notes"),
             stage_events=_require_json_object_list_field(data, "stage_events"),
             pending_approval=_from_optional_dict(data, "pending_approval", PendingApprovalRecord.from_dict),
@@ -636,9 +636,9 @@ class WorkflowCheckpointStore:
                 field="revision",
                 details={"expected": 0, "value": checkpoint.revision},
             )
-        if checkpoint.status != "created":
+        if checkpoint.status not in {"created", "pending_approval"}:
             raise WorkflowCheckpointError(
-                "new checkpoints must start in created status",
+                "new checkpoints must start in created or pending_approval status",
                 code=WORKFLOW_CHECKPOINT_INVALID,
                 field="status",
             )
@@ -1023,9 +1023,9 @@ def _validate_checkpoint_state(checkpoint: WorkflowCheckpoint) -> None:
                 code=WORKFLOW_CHECKPOINT_INVALID,
                 field="execution_claim",
             )
-        if checkpoint.approval_decision is not None:
+        if checkpoint.approval_decision is not None and checkpoint.approval_decision.status != "pending":
             raise WorkflowCheckpointError(
-                "pending approval checkpoints must not include approval decisions",
+                "pending approval checkpoints require a pending approval decision",
                 code=WORKFLOW_CHECKPOINT_INVALID,
                 field="approval_decision",
             )
@@ -1047,6 +1047,31 @@ def _validate_checkpoint_state(checkpoint: WorkflowCheckpoint) -> None:
                 code=WORKFLOW_CHECKPOINT_INVALID,
                 field="pending_approval",
             )
+        if checkpoint.approval_decision is not None:
+            if checkpoint.approval_decision.checkpoint_id != checkpoint.checkpoint_id:
+                raise WorkflowCheckpointError(
+                    "pending approval decision checkpoint_id mismatch",
+                    code=WORKFLOW_CHECKPOINT_INVALID,
+                    field="approval_decision",
+                )
+            if checkpoint.approval_decision.workflow_run_id != checkpoint.workflow_run_id:
+                raise WorkflowCheckpointError(
+                    "pending approval decision workflow_run_id mismatch",
+                    code=WORKFLOW_CHECKPOINT_INVALID,
+                    field="approval_decision",
+                )
+            if checkpoint.approval_decision.node_id != checkpoint.pending_node_id:
+                raise WorkflowCheckpointError(
+                    "pending approval decision node_id mismatch",
+                    code=WORKFLOW_CHECKPOINT_INVALID,
+                    field="approval_decision",
+                )
+            if checkpoint.approval_decision.tool_name != checkpoint.pending_approval.tool_name:
+                raise WorkflowCheckpointError(
+                    "pending approval decision tool_name mismatch",
+                    code=WORKFLOW_CHECKPOINT_INVALID,
+                    field="approval_decision",
+                )
     elif status == "approved":
         if checkpoint.approval_decision is None:
             raise WorkflowCheckpointError(
@@ -1491,6 +1516,37 @@ def _require_string_list_field(data: dict[str, Any], field_name: str) -> list[st
                 field=f"{field_name}[{index}]",
             )
         result.append(item)
+    return result
+
+
+def _require_action_results_field(data: dict[str, Any], field_name: str) -> list[Any]:
+    value = data[field_name]
+    if not isinstance(value, list):
+        raise WorkflowCheckpointError(
+            f"{field_name} must be a list of JSON-safe action records",
+            code=WORKFLOW_CHECKPOINT_INVALID,
+            field=field_name,
+        )
+    result: list[Any] = []
+    for index, item in enumerate(value):
+        if isinstance(item, dict):
+            _ensure_json_safe(item, field_name=f"{field_name}[{index}]")
+            result.append({str(key): _clone_json_value(val) for key, val in item.items()})
+            continue
+        if isinstance(item, str):
+            try:
+                parsed = json.loads(item)
+            except json.JSONDecodeError:
+                _require_safe_summary_text(item, f"{field_name}[{index}]")
+            else:
+                _ensure_json_safe(parsed, field_name=f"{field_name}[{index}]")
+            result.append(item)
+            continue
+        raise WorkflowCheckpointError(
+            f"{field_name} must contain JSON objects or safe text strings",
+            code=WORKFLOW_CHECKPOINT_INVALID,
+            field=f"{field_name}[{index}]",
+        )
     return result
 
 

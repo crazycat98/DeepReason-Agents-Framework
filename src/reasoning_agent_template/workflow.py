@@ -38,6 +38,17 @@ from reasoning_agent_template.workflow_spec import (
     WorkflowNodeSpec,
     load_workflow_spec,
 )
+from reasoning_agent_template.workflow_checkpoints import (
+    ApprovalDecisionRecord,
+    PendingApprovalRecord,
+    WORKFLOW_CHECKPOINT_REVISION_CONFLICT,
+    WORKFLOW_CHECKPOINT_WORKSPACE_MISMATCH,
+    WorkflowCheckpoint,
+    WorkflowCheckpointError,
+    WorkflowCheckpointStore,
+    compute_workflow_spec_hash,
+    new_checkpoint_id,
+)
 
 
 STAGES = [
@@ -104,6 +115,8 @@ PLUGIN_TOOL_APPROVAL_APPROVER_MISSING = "approval_decision_approver_missing"
 PLUGIN_TOOL_APPROVAL_CONTEXT_CHANGED = "approval_context_changed"
 PLUGIN_TOOL_APPROVAL_PAYLOAD_HASH_FAILED = "approval_payload_hash_failed"
 PLUGIN_TOOL_APPROVAL_SCHEMA_HASH_FAILED = "approval_schema_hash_failed"
+PLUGIN_TOOL_CHECKPOINT_CREATE_FAILED = "workflow_checkpoint_create_failed"
+PLUGIN_TOOL_CHECKPOINT_SPEC_HASH_FAILED = "workflow_checkpoint_spec_hash_failed"
 PLUGIN_TOOL_TARGET_PATH_GATE_NOT_IMPLEMENTED = "workflow_target_path_gate_not_implemented"
 PLUGIN_TOOL_MAX_RESULT_DEPTH = 6
 PLUGIN_TOOL_MAX_COLLECTION_ITEMS = 50
@@ -163,6 +176,7 @@ class TemplateCoordinator:
         tool_resolver: Callable[[str], RuntimeTool] | None = None,
         plugin_tool_payload_builder: Callable[[WorkflowNodeSpec, AgentState], dict[str, Any]] | None = None,
         plugin_tool_approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        workflow_checkpoint_store: WorkflowCheckpointStore | None = None,
     ):
         self.config = config
         self.workspace_root = Path(workspace_root)
@@ -170,6 +184,7 @@ class TemplateCoordinator:
         self.tool_resolver = tool_resolver
         self.plugin_tool_payload_builder = plugin_tool_payload_builder
         self.plugin_tool_approval_resolver = plugin_tool_approval_resolver
+        self.workflow_checkpoint_store = workflow_checkpoint_store
         self.ledger = EvidenceLedger(self.workspace_root / "evidence" / "ledger.jsonl")
         self.gate_policy = GatePolicy(
             workspace_root=self.workspace_root,
@@ -185,9 +200,10 @@ class TemplateCoordinator:
     def run(self, user_goal: str, *, routing_decision: dict | None = None) -> WorkflowResult:
         state = AgentState(user_goal=user_goal)
         workflow_run_id = f"workflow_run_{uuid.uuid4().hex}"
+        completed_node_ids: list[str] = []
         if routing_decision:
             state.routing_decision = dict(routing_decision)
-        for node in self.workflow_spec.execution_nodes():
+        for node_index, node in enumerate(self.workflow_spec.execution_nodes()):
             stage = node.id
             started = perf_counter()
             state.current_stage = stage
@@ -202,7 +218,13 @@ class TemplateCoordinator:
                 }
             )
             self._emit_progress(state, state.stage_events[-1])
-            should_continue = self._run_node(node, state, workflow_run_id=workflow_run_id)
+            should_continue = self._run_node(
+                node,
+                state,
+                workflow_run_id=workflow_run_id,
+                node_index=node_index,
+                completed_node_ids=list(completed_node_ids),
+            )
             state.stage_events.append(
                 {
                     "time": utc_now(),
@@ -214,6 +236,8 @@ class TemplateCoordinator:
                 }
             )
             self._emit_progress(state, state.stage_events[-1])
+            if should_continue:
+                completed_node_ids.append(node.id)
             if not should_continue:
                 break
         return WorkflowResult(
@@ -228,16 +252,38 @@ class TemplateCoordinator:
         if self.event_callback is not None:
             self.event_callback(state, event)
 
-    def _run_node(self, node: WorkflowNodeSpec, state: AgentState, *, workflow_run_id: str) -> bool:
+    def _run_node(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        workflow_run_id: str,
+        node_index: int,
+        completed_node_ids: list[str],
+    ) -> bool:
         if node.handler_kind == "plugin_tool":
-            return self._plugin_tool_node(node, state, workflow_run_id=workflow_run_id)
+            return self._plugin_tool_node(
+                node,
+                state,
+                workflow_run_id=workflow_run_id,
+                node_index=node_index,
+                completed_node_ids=completed_node_ids,
+            )
         handler = getattr(self, f"_{node.handler}", None)
         if handler is None:
             raise ValueError(f"workflow node {node.id} uses unknown builtin handler: {node.handler}")
         handler(state)
         return True
 
-    def _plugin_tool_node(self, node: WorkflowNodeSpec, state: AgentState, *, workflow_run_id: str) -> bool:
+    def _plugin_tool_node(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        workflow_run_id: str,
+        node_index: int,
+        completed_node_ids: list[str],
+    ) -> bool:
         state.action_results.append(f"plugin_tool node {node.id} requested handler {node.handler}")
         tool_name = str(node.handler or "").strip()
         if not tool_name:
@@ -401,6 +447,20 @@ class TemplateCoordinator:
                 schema_hash=schema_hash,
                 payload=payload_copy,
             )
+            if self.workflow_checkpoint_store is not None:
+                return self._plugin_tool_pending_checkpoint_path(
+                    node,
+                    state,
+                    tool=tool,
+                    tool_name=tool_name,
+                    risk_level=risk_level,
+                    approval_request=approval_request,
+                    payload=payload_copy,
+                    input_schema=input_schema,
+                    workflow_run_id=workflow_run_id,
+                    completed_node_ids=completed_node_ids,
+                    node_index=node_index,
+                )
             self._record_plugin_tool_approval_request(node, state, request=approval_request)
             if self.plugin_tool_approval_resolver is None:
                 self._record_plugin_tool_interrupted(
@@ -598,6 +658,256 @@ class TemplateCoordinator:
             return False
         return True
 
+    def _plugin_tool_pending_checkpoint_path(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        tool: RuntimeTool,
+        tool_name: str,
+        risk_level: str,
+        approval_request: dict[str, Any],
+        payload: dict[str, Any],
+        input_schema: dict[str, Any],
+        workflow_run_id: str,
+        completed_node_ids: list[str],
+        node_index: int,
+    ) -> bool:
+        if self.plugin_tool_approval_resolver is None:
+            return self._persist_pending_plugin_tool_checkpoint(
+                node,
+                state,
+                tool_name=tool_name,
+                risk_level=risk_level,
+                approval_request=approval_request,
+                decision=None,
+                workflow_run_id=workflow_run_id,
+                completed_node_ids=completed_node_ids,
+                node_index=node_index,
+            )
+        try:
+            raw_decision = self.plugin_tool_approval_resolver(deepcopy(approval_request))
+        except Exception as exc:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=PLUGIN_TOOL_APPROVAL_RESOLVER_FAILED,
+                message=f"approval resolver failed: {_safe_error_message(exc)}",
+                risk_level=risk_level,
+                stage="approval",
+            )
+            return False
+        try:
+            decision = _validate_plugin_tool_approval_decision(raw_decision, approval_request)
+        except _PluginToolApprovalDecisionError as exc:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=exc.code,
+                message=str(exc),
+                risk_level=risk_level,
+                stage="approval_validation",
+            )
+            return False
+        decision_status = decision["status"]
+        if decision_status == "pending":
+            return self._persist_pending_plugin_tool_checkpoint(
+                node,
+                state,
+                tool_name=tool_name,
+                risk_level=risk_level,
+                approval_request=approval_request,
+                decision=decision,
+                workflow_run_id=workflow_run_id,
+                completed_node_ids=completed_node_ids,
+                node_index=node_index,
+            )
+        self._record_plugin_tool_approval_request(node, state, request=approval_request)
+        self._record_plugin_tool_approval_decision(state, decision=decision)
+        if decision_status == "denied":
+            self._record_plugin_tool_denied(
+                node,
+                state,
+                tool_name=tool_name,
+                risk_level=risk_level,
+                approval_request_id=approval_request["request_id"],
+            )
+            return False
+        if not self._approval_context_is_current(
+            tool=tool,
+            request=approval_request,
+            payload=payload,
+            input_schema=input_schema,
+        ):
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=PLUGIN_TOOL_APPROVAL_CONTEXT_CHANGED,
+                message="approval context changed before tool execution",
+                risk_level=risk_level,
+                stage="approval_validation",
+            )
+            return False
+        if getattr(tool, "target_path_argument", None) is not None:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=PLUGIN_TOOL_TARGET_PATH_GATE_NOT_IMPLEMENTED,
+                message="workflow target path gate is not implemented for approved plugin tools",
+                risk_level=risk_level,
+                stage="approval_validation",
+            )
+            return False
+        return self._execute_plugin_tool_action(
+            node,
+            state,
+            tool=tool,
+            tool_name=tool_name,
+            risk_level=risk_level,
+            payload=deepcopy(payload),
+            approval_request_id=approval_request["request_id"],
+            approval_decision="approved",
+            decided_by=decision.get("decided_by"),
+        )
+
+    def _persist_pending_plugin_tool_checkpoint(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        tool_name: str,
+        risk_level: str,
+        approval_request: dict[str, Any],
+        decision: dict[str, Any] | None,
+        workflow_run_id: str,
+        completed_node_ids: list[str],
+        node_index: int,
+    ) -> bool:
+        checkpoint_store = self.workflow_checkpoint_store
+        if checkpoint_store is None:
+            raise RuntimeError("workflow checkpoint store is required for checkpoint persistence")
+        checkpoint_id = new_checkpoint_id()
+        checkpoint_revision = 1
+        public_request = _with_checkpoint_persistence_binding(
+            approval_request,
+            checkpoint_id=checkpoint_id,
+            checkpoint_revision=checkpoint_revision,
+        )
+        public_decision = (
+            _with_checkpoint_binding(
+                decision,
+                checkpoint_id=checkpoint_id,
+                checkpoint_revision=checkpoint_revision,
+            )
+            if decision is not None
+            else None
+        )
+        interrupted_record = _build_plugin_tool_interrupted_record(
+            node,
+            tool_name=tool_name,
+            risk_level=risk_level,
+            approval_request_id=approval_request["request_id"],
+            checkpoint_id=checkpoint_id,
+            checkpoint_revision=checkpoint_revision,
+            checkpoint_persisted=True,
+        )
+        planned_action_results = [
+            *state.action_results,
+            _safe_json_dumps(public_request),
+        ]
+        if public_decision is not None:
+            planned_action_results.append(_safe_json_dumps(public_decision))
+        planned_action_results.append(_safe_json_dumps(interrupted_record))
+        planned_stage_events = [
+            *state.stage_events,
+            _build_plugin_tool_approval_request_event(node, public_request),
+        ]
+        try:
+            workflow_spec_hash = compute_workflow_spec_hash(self.workflow_spec.to_dict())
+            created_at = utc_now()
+            checkpoint = WorkflowCheckpoint(
+                checkpoint_version=1,
+                checkpoint_id=checkpoint_id,
+                workflow_run_id=workflow_run_id,
+                workspace_fingerprint=checkpoint_store.workspace_fingerprint,
+                workflow_spec_hash=workflow_spec_hash,
+                revision=0,
+                status="pending_approval",
+                created_at=created_at,
+                updated_at=created_at,
+                next_node_index=node_index,
+                pending_node_id=node.id,
+                completed_node_ids=list(completed_node_ids),
+                failed_node_id=None,
+                action_results=planned_action_results,
+                verification_notes=list(state.verification_notes),
+                stage_events=planned_stage_events,
+                pending_approval=_pending_approval_record_from_request(approval_request),
+                approval_decision=(
+                    _approval_decision_record_from_decision(
+                        decision,
+                        checkpoint_id=checkpoint_id,
+                        checkpoint_revision=checkpoint_revision,
+                    )
+                    if decision is not None
+                    else None
+                ),
+                execution_claim=None,
+                last_error_code=None,
+                last_error_message=None,
+            )
+        except Exception as exc:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=PLUGIN_TOOL_CHECKPOINT_SPEC_HASH_FAILED,
+                message=f"workflow checkpoint construction failed: {_safe_error_message(exc)}",
+                risk_level=risk_level,
+                stage="checkpoint",
+            )
+            return False
+        try:
+            persisted = checkpoint_store.create(checkpoint)
+            _assert_persisted_pending_checkpoint(
+                persisted,
+                checkpoint_id=checkpoint_id,
+                workflow_run_id=workflow_run_id,
+                workflow_spec_hash=workflow_spec_hash,
+                workspace_fingerprint=checkpoint_store.workspace_fingerprint,
+                pending_node_id=node.id,
+                pending_request_id=approval_request["request_id"],
+            )
+        except Exception as exc:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=_error_code(exc) if isinstance(exc, WorkflowCheckpointError) else PLUGIN_TOOL_CHECKPOINT_CREATE_FAILED,
+                message=f"workflow checkpoint create failed: {_safe_error_message(exc)}",
+                risk_level=risk_level,
+                stage="checkpoint",
+            )
+            return False
+        self._record_plugin_tool_approval_request(node, state, request=public_request)
+        if public_decision is not None:
+            self._record_plugin_tool_approval_decision(state, decision=public_decision)
+        self._record_plugin_tool_interrupted(
+            node,
+            state,
+            tool_name=tool_name,
+            risk_level=risk_level,
+            approval_request_id=approval_request["request_id"],
+            checkpoint_id=checkpoint_id,
+            checkpoint_revision=checkpoint_revision,
+            checkpoint_persisted=True,
+        )
+        return False
+
     def _record_plugin_tool_completed(
         self,
         node: WorkflowNodeSpec,
@@ -705,18 +1015,7 @@ class TemplateCoordinator:
         request: dict[str, Any],
     ) -> None:
         state.action_results.append(_safe_json_dumps(request))
-        event = {
-            "time": utc_now(),
-            "agent": node.agent,
-            "kind": "approval_requested",
-            "message": f"plugin_tool node {node.id} requires approval",
-            "node_id": node.id,
-            "request_id": request["request_id"],
-            "risk_level": request["risk_level"],
-            "stage": node.id,
-            "status": "pending",
-            "tool_name": request["tool_name"],
-        }
+        event = _build_plugin_tool_approval_request_event(node, request)
         state.stage_events.append(event)
         self._emit_progress(state, event)
 
@@ -736,23 +1035,21 @@ class TemplateCoordinator:
         tool_name: str,
         risk_level: str,
         approval_request_id: str,
+        checkpoint_id: str | None = None,
+        checkpoint_revision: int | None = None,
+        checkpoint_persisted: bool | None = None,
     ) -> None:
-        message = "Tool execution requires explicit approval; workflow stopped."
-        safe_code = _safe_error_code(PLUGIN_TOOL_APPROVAL_REQUIRED)
         state.action_results.append(
             _safe_json_dumps(
-                {
-                    "approval_request_id": approval_request_id,
-                    "error_code": safe_code,
-                    "error_message": _safe_error_message(message),
-                    "kind": PLUGIN_TOOL_RECORD_KIND,
-                    "node_id": node.id,
-                    "resume_supported": False,
-                    "risk_level": risk_level,
-                    "stage": "approval",
-                    "status": "interrupted",
-                    "tool_name": tool_name,
-                }
+                _build_plugin_tool_interrupted_record(
+                    node,
+                    tool_name=tool_name,
+                    risk_level=risk_level,
+                    approval_request_id=approval_request_id,
+                    checkpoint_id=checkpoint_id,
+                    checkpoint_revision=checkpoint_revision,
+                    checkpoint_persisted=checkpoint_persisted,
+                )
             )
         )
         state.verification_notes.append(
@@ -1586,6 +1883,174 @@ def _build_plugin_tool_approval_request(
         "tool_name": tool_name,
         "workflow_run_id": workflow_run_id,
     }
+
+
+def _build_plugin_tool_approval_request_event(node: WorkflowNodeSpec, request: dict[str, Any]) -> dict[str, Any]:
+    event = {
+        "time": utc_now(),
+        "agent": node.agent,
+        "kind": "approval_requested",
+        "message": f"plugin_tool node {node.id} requires approval",
+        "node_id": node.id,
+        "request_id": request["request_id"],
+        "risk_level": request["risk_level"],
+        "stage": node.id,
+        "status": "pending",
+        "tool_name": request["tool_name"],
+    }
+    if "checkpoint_id" in request:
+        event["checkpoint_id"] = request["checkpoint_id"]
+    if "checkpoint_revision" in request:
+        event["checkpoint_revision"] = request["checkpoint_revision"]
+    if "checkpoint_persisted" in request:
+        event["checkpoint_persisted"] = request["checkpoint_persisted"]
+    return event
+
+
+def _build_plugin_tool_interrupted_record(
+    node: WorkflowNodeSpec,
+    *,
+    tool_name: str,
+    risk_level: str,
+    approval_request_id: str,
+    checkpoint_id: str | None = None,
+    checkpoint_revision: int | None = None,
+    checkpoint_persisted: bool | None = None,
+) -> dict[str, Any]:
+    record = {
+        "approval_request_id": approval_request_id,
+        "error_code": _safe_error_code(PLUGIN_TOOL_APPROVAL_REQUIRED),
+        "error_message": _safe_error_message("Tool execution requires explicit approval; workflow stopped."),
+        "kind": PLUGIN_TOOL_RECORD_KIND,
+        "node_id": node.id,
+        "resume_supported": False,
+        "risk_level": risk_level,
+        "stage": "approval",
+        "status": "interrupted",
+        "tool_name": tool_name,
+    }
+    if checkpoint_id is not None:
+        record["checkpoint_id"] = checkpoint_id
+    if checkpoint_revision is not None:
+        record["checkpoint_revision"] = checkpoint_revision
+    if checkpoint_persisted is not None:
+        record["checkpoint_persisted"] = checkpoint_persisted
+    return record
+
+
+def _with_checkpoint_binding(record: dict[str, Any], *, checkpoint_id: str, checkpoint_revision: int) -> dict[str, Any]:
+    bound = dict(record)
+    bound["checkpoint_id"] = checkpoint_id
+    bound["checkpoint_revision"] = checkpoint_revision
+    return bound
+
+
+def _with_checkpoint_persistence_binding(record: dict[str, Any], *, checkpoint_id: str, checkpoint_revision: int) -> dict[str, Any]:
+    bound = _with_checkpoint_binding(record, checkpoint_id=checkpoint_id, checkpoint_revision=checkpoint_revision)
+    bound["checkpoint_persisted"] = True
+    return bound
+
+
+def _pending_approval_record_from_request(request: dict[str, Any]) -> PendingApprovalRecord:
+    return PendingApprovalRecord(
+        request_id=request["request_id"],
+        workflow_run_id=request["workflow_run_id"],
+        node_id=request["node_id"],
+        tool_name=request["tool_name"],
+        risk_level=request["risk_level"],
+        approval_action=request["approval_action"],
+        payload_hash=request["payload_hash"],
+        schema_hash=request["schema_hash"],
+        created_at=request["created_at"],
+        status=request["status"],
+        payload_summary=request["payload_summary"],
+    )
+
+
+def _approval_decision_record_from_decision(
+    decision: dict[str, Any],
+    *,
+    checkpoint_id: str,
+    checkpoint_revision: int,
+) -> ApprovalDecisionRecord:
+    return ApprovalDecisionRecord(
+        request_id=decision["request_id"],
+        checkpoint_id=checkpoint_id,
+        checkpoint_revision=checkpoint_revision,
+        workflow_run_id=decision["workflow_run_id"],
+        node_id=decision["node_id"],
+        tool_name=decision["tool_name"],
+        risk_level=decision["risk_level"],
+        approval_action=decision["approval_action"],
+        payload_hash=decision["payload_hash"],
+        schema_hash=decision["schema_hash"],
+        status=decision["status"],
+        decided_at=decision["decided_at"],
+        decided_by=decision.get("decided_by"),
+        reason=decision.get("reason"),
+    )
+
+
+def _assert_persisted_pending_checkpoint(
+    checkpoint: WorkflowCheckpoint,
+    *,
+    checkpoint_id: str,
+    workflow_run_id: str,
+    workflow_spec_hash: str,
+    workspace_fingerprint: str,
+    pending_node_id: str,
+    pending_request_id: str,
+) -> None:
+    if not isinstance(checkpoint, WorkflowCheckpoint):
+        raise WorkflowCheckpointError(
+            "checkpoint create returned an invalid object",
+            code=WORKFLOW_CHECKPOINT_REVISION_CONFLICT,
+            field="checkpoint",
+        )
+    if checkpoint.checkpoint_id != checkpoint_id:
+        raise WorkflowCheckpointError("checkpoint id mismatch", code=WORKFLOW_CHECKPOINT_REVISION_CONFLICT, field="checkpoint_id")
+    if checkpoint.workflow_run_id != workflow_run_id:
+        raise WorkflowCheckpointError(
+            "workflow run id mismatch",
+            code=WORKFLOW_CHECKPOINT_REVISION_CONFLICT,
+            field="workflow_run_id",
+        )
+    if checkpoint.revision != 1:
+        raise WorkflowCheckpointError(
+            "checkpoint revision mismatch",
+            code=WORKFLOW_CHECKPOINT_REVISION_CONFLICT,
+            field="revision",
+        )
+    if checkpoint.status != "pending_approval":
+        raise WorkflowCheckpointError(
+            "checkpoint status mismatch",
+            code=WORKFLOW_CHECKPOINT_REVISION_CONFLICT,
+            field="status",
+        )
+    if checkpoint.pending_node_id != pending_node_id:
+        raise WorkflowCheckpointError(
+            "checkpoint pending node mismatch",
+            code=WORKFLOW_CHECKPOINT_REVISION_CONFLICT,
+            field="pending_node_id",
+        )
+    if checkpoint.pending_approval is None or checkpoint.pending_approval.request_id != pending_request_id:
+        raise WorkflowCheckpointError(
+            "checkpoint pending approval request mismatch",
+            code=WORKFLOW_CHECKPOINT_REVISION_CONFLICT,
+            field="pending_approval",
+        )
+    if checkpoint.workflow_spec_hash != workflow_spec_hash:
+        raise WorkflowCheckpointError(
+            "workflow spec hash mismatch",
+            code=WORKFLOW_CHECKPOINT_REVISION_CONFLICT,
+            field="workflow_spec_hash",
+        )
+    if checkpoint.workspace_fingerprint != workspace_fingerprint:
+        raise WorkflowCheckpointError(
+            "workspace fingerprint mismatch",
+            code=WORKFLOW_CHECKPOINT_WORKSPACE_MISMATCH,
+            field="workspace_fingerprint",
+        )
 
 
 def _validate_plugin_tool_approval_decision(
