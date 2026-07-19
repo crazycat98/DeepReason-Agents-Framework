@@ -6,8 +6,17 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from reasoning_agent_template.config import AgentConfig
-from reasoning_agent_template.gates import GatePolicy
-from reasoning_agent_template.models import GateDecision, RuntimeHandle, utc_now
+from reasoning_agent_template.gates import (
+    DEFAULT_RUNTIME_TOOL_APPROVAL_ACTION,
+    GatePolicy,
+    RUNTIME_TOOL_APPROVAL_REQUIRED_RISKS,
+    TOOL_RISK_CONFIGURATION_INVALID,
+    ToolRiskConfigurationError,
+    normalize_tool_risk,
+    runtime_tool_gate_action,
+    runtime_tool_requires_gate,
+)
+from reasoning_agent_template.models import GateDecision, RuntimeHandle, stable_hash, utc_now
 from reasoning_agent_template.sessions import SessionStore
 
 
@@ -321,15 +330,82 @@ class AgentRuntime:
         tool: RuntimeTool,
         arguments: dict[str, Any],
     ) -> GateDecision | None:
-        if tool.approval_action is None:
+        try:
+            risk_level = normalize_tool_risk(tool.risk_level)
+            requires_gate = runtime_tool_requires_gate(
+                risk_level=risk_level,
+                approval_action=tool.approval_action,
+            )
+        except ToolRiskConfigurationError as exc:
+            return _invalid_tool_risk_decision(tool_name=tool.name, reason=str(exc))
+
+        if not requires_gate:
             return None
-        return self.gate_policy.evaluate(
-            action=tool.approval_action,
-            risk_level=tool.risk_level,
+
+        action = runtime_tool_gate_action(
+            risk_level=risk_level,
+            tool_name=tool.name,
+            approval_action=tool.approval_action,
+        )
+        if action is None:
+            action = DEFAULT_RUNTIME_TOOL_APPROVAL_ACTION
+        approved_by = _effective_approved_by(tool.approved_by, self.approved_by)
+        decision = self.gate_policy.evaluate(
+            action=action,
+            risk_level=risk_level,
             evidence=[],
             target_path=tool.target_path(arguments),
-            approved_by=tool.approved_by or self.approved_by,
+            approved_by=approved_by,
         )
+        if risk_level in RUNTIME_TOOL_APPROVAL_REQUIRED_RISKS and approved_by is None:
+            return _with_missing_approval_reason(
+                decision,
+                action=action,
+                risk_level=risk_level,
+            )
+        return decision
+
+
+def _effective_approved_by(tool_approved_by: str | None, runtime_approved_by: str | None) -> str | None:
+    for value in (tool_approved_by, runtime_approved_by):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _invalid_tool_risk_decision(*, tool_name: str, reason: str) -> GateDecision:
+    safe_reason = f"{TOOL_RISK_CONFIGURATION_INVALID}: {reason}"
+    gate_id = f"gate_{stable_hash('|'.join([tool_name, 'unknown', 'deny', safe_reason]))[:12]}"
+    return GateDecision(
+        gate_id=gate_id,
+        risk_level="unknown",
+        status="deny",
+        reasons=[safe_reason],
+        required_evidence=[],
+    )
+
+
+def _with_missing_approval_reason(
+    decision: GateDecision,
+    *,
+    action: str,
+    risk_level: str,
+) -> GateDecision:
+    reason = f"{action} requires approved_by for {risk_level} runtime tool"
+    reasons = list(decision.reasons)
+    if reason not in reasons:
+        reasons.append(reason)
+    status = "deny" if decision.status == "deny" else "interrupt"
+    gate_id = f"gate_{stable_hash('|'.join([action, risk_level, status, *reasons]))[:12]}"
+    return GateDecision(
+        gate_id=gate_id,
+        risk_level=risk_level,
+        status=status,
+        reasons=reasons,
+        required_evidence=list(decision.required_evidence),
+        approved_by=decision.approved_by,
+        state_snapshot_id=decision.state_snapshot_id,
+    )
 
 
 def _stringify_tool_result(value: Any) -> str:

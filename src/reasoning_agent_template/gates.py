@@ -5,6 +5,60 @@ from pathlib import Path
 from reasoning_agent_template.models import EvidenceItem, GateDecision, stable_hash
 
 
+DEFAULT_RUNTIME_TOOL_APPROVAL_ACTION = "execute_runtime_tool"
+TOOL_RISK_CONFIGURATION_INVALID = "tool_risk_configuration_invalid"
+SUPPORTED_RUNTIME_TOOL_RISK_LEVELS = frozenset({"none", "low", "medium", "high", "critical"})
+RUNTIME_TOOL_APPROVAL_REQUIRED_RISKS = frozenset({"medium", "high", "critical"})
+
+
+class ToolRiskConfigurationError(ValueError):
+    code = TOOL_RISK_CONFIGURATION_INVALID
+
+
+def normalize_tool_risk(risk_level: object) -> str:
+    if not isinstance(risk_level, str):
+        raise ToolRiskConfigurationError("runtime tool risk_level must be a string")
+    normalized = risk_level.strip().lower()
+    if not normalized:
+        raise ToolRiskConfigurationError("runtime tool risk_level must not be empty")
+    if normalized not in SUPPORTED_RUNTIME_TOOL_RISK_LEVELS:
+        raise ToolRiskConfigurationError(
+            "runtime tool risk_level must be one of: "
+            + ", ".join(sorted(SUPPORTED_RUNTIME_TOOL_RISK_LEVELS))
+        )
+    return normalized
+
+
+def runtime_tool_requires_gate(
+    *,
+    risk_level: object,
+    approval_action: object,
+) -> bool:
+    normalized = normalize_tool_risk(risk_level)
+    if normalized in RUNTIME_TOOL_APPROVAL_REQUIRED_RISKS:
+        return True
+    return _has_explicit_approval_action(approval_action)
+
+
+def runtime_tool_gate_action(
+    *,
+    risk_level: object,
+    tool_name: str,
+    approval_action: object,
+) -> str | None:
+    del tool_name
+    normalized = normalize_tool_risk(risk_level)
+    if _has_explicit_approval_action(approval_action):
+        return str(approval_action).strip()
+    if normalized in RUNTIME_TOOL_APPROVAL_REQUIRED_RISKS:
+        return DEFAULT_RUNTIME_TOOL_APPROVAL_ACTION
+    return None
+
+
+def _has_explicit_approval_action(approval_action: object) -> bool:
+    return isinstance(approval_action, str) and bool(approval_action.strip())
+
+
 class GatePolicy:
     """Evidence, approval, and workspace boundary checks for risky actions."""
 
