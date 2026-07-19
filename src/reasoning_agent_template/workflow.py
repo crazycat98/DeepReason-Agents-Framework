@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import re
+import uuid
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
@@ -11,7 +13,14 @@ from typing import Any, Callable
 from reasoning_agent_template.config import AgentConfig
 from reasoning_agent_template.evidence import EvidenceConsolidationEngine, EvidenceLedger
 from reasoning_agent_template.external_evidence import ExternalEvidenceSearch
-from reasoning_agent_template.gates import GatePolicy
+from reasoning_agent_template.gates import (
+    TOOL_RISK_CONFIGURATION_INVALID,
+    GatePolicy,
+    ToolRiskConfigurationError,
+    normalize_tool_risk,
+    runtime_tool_gate_action,
+    runtime_tool_requires_gate,
+)
 from reasoning_agent_template.knowledge import LocalKnowledgeBase
 from reasoning_agent_template.models import (
     AgentState,
@@ -84,8 +93,13 @@ PROTECTED_ACTION_TERMS = {
 }
 
 PLUGIN_TOOL_RECORD_KIND = "plugin_tool_execution"
+PLUGIN_TOOL_APPROVAL_REQUEST_KIND = "plugin_tool_approval_request"
+PLUGIN_TOOL_APPROVAL_REQUIRED = "approval_required"
+PLUGIN_TOOL_APPROVAL_PAYLOAD_HASH_FAILED = "approval_payload_hash_failed"
+PLUGIN_TOOL_APPROVAL_SCHEMA_HASH_FAILED = "approval_schema_hash_failed"
 PLUGIN_TOOL_MAX_RESULT_DEPTH = 6
 PLUGIN_TOOL_MAX_COLLECTION_ITEMS = 50
+PLUGIN_TOOL_MAX_SUMMARY_KEYS = 50
 PLUGIN_TOOL_MAX_STRING_LENGTH = 512
 PLUGIN_TOOL_ERROR_MESSAGE_LIMIT = 240
 PLUGIN_TOOL_SUPPORTED_SCHEMA_KEYWORDS = {
@@ -160,6 +174,7 @@ class TemplateCoordinator:
 
     def run(self, user_goal: str, *, routing_decision: dict | None = None) -> WorkflowResult:
         state = AgentState(user_goal=user_goal)
+        workflow_run_id = f"workflow_run_{uuid.uuid4().hex}"
         if routing_decision:
             state.routing_decision = dict(routing_decision)
         for node in self.workflow_spec.execution_nodes():
@@ -177,7 +192,7 @@ class TemplateCoordinator:
                 }
             )
             self._emit_progress(state, state.stage_events[-1])
-            self._run_node(node, state)
+            should_continue = self._run_node(node, state, workflow_run_id=workflow_run_id)
             state.stage_events.append(
                 {
                     "time": utc_now(),
@@ -189,6 +204,8 @@ class TemplateCoordinator:
                 }
             )
             self._emit_progress(state, state.stage_events[-1])
+            if not should_continue:
+                break
         return WorkflowResult(
             answer=state.answer,
             state=state,
@@ -201,16 +218,16 @@ class TemplateCoordinator:
         if self.event_callback is not None:
             self.event_callback(state, event)
 
-    def _run_node(self, node: WorkflowNodeSpec, state: AgentState) -> None:
+    def _run_node(self, node: WorkflowNodeSpec, state: AgentState, *, workflow_run_id: str) -> bool:
         if node.handler_kind == "plugin_tool":
-            self._plugin_tool_node(node, state)
-            return
+            return self._plugin_tool_node(node, state, workflow_run_id=workflow_run_id)
         handler = getattr(self, f"_{node.handler}", None)
         if handler is None:
             raise ValueError(f"workflow node {node.id} uses unknown builtin handler: {node.handler}")
         handler(state)
+        return True
 
-    def _plugin_tool_node(self, node: WorkflowNodeSpec, state: AgentState) -> None:
+    def _plugin_tool_node(self, node: WorkflowNodeSpec, state: AgentState, *, workflow_run_id: str) -> bool:
         state.action_results.append(f"plugin_tool node {node.id} requested handler {node.handler}")
         tool_name = str(node.handler or "").strip()
         if not tool_name:
@@ -223,10 +240,10 @@ class TemplateCoordinator:
                 risk_level="",
                 stage="resolve",
             )
-            return
+            return True
         if self.tool_resolver is None:
             state.verification_notes.append(f"plugin_tool node {node.id} has no local executor")
-            return
+            return True
         try:
             tool = self.tool_resolver(tool_name)
         except Exception as exc:
@@ -239,7 +256,7 @@ class TemplateCoordinator:
                 risk_level="",
                 stage="resolve",
             )
-            return
+            return True
         if not _is_runtime_tool_like(tool):
             self._record_plugin_tool_failure(
                 node,
@@ -250,7 +267,7 @@ class TemplateCoordinator:
                 risk_level="",
                 stage="resolve",
             )
-            return
+            return True
         if tool.name != tool_name:
             self._record_plugin_tool_failure(
                 node,
@@ -261,24 +278,21 @@ class TemplateCoordinator:
                 risk_level="",
                 stage="resolve",
             )
-            return
+            return True
 
-        risk_raw = getattr(tool, "risk_level", None)
-        risk_level = str(risk_raw).strip().lower() if isinstance(risk_raw, str) else ""
-        if risk_level != "low":
-            self._record_plugin_tool_not_executed(
+        try:
+            risk_level = normalize_tool_risk(getattr(tool, "risk_level", None))
+        except ToolRiskConfigurationError as exc:
+            self._record_plugin_tool_failure(
                 node,
                 state,
                 tool_name=tool_name,
-                code="approval_not_implemented",
-                message=(
-                    f"plugin_tool risk_level={risk_level!r} requires a later "
-                    "approval/interruption mechanism"
-                ),
-                risk_level=risk_level,
+                code=TOOL_RISK_CONFIGURATION_INVALID,
+                message=str(exc),
+                risk_level="unknown",
                 stage="risk_gate",
             )
-            return
+            return False
         if self.plugin_tool_payload_builder is None:
             self._record_plugin_tool_not_executed(
                 node,
@@ -289,7 +303,7 @@ class TemplateCoordinator:
                 risk_level=risk_level,
                 stage="payload_build",
             )
-            return
+            return True
         try:
             payload = self.plugin_tool_payload_builder(node, state)
         except Exception as exc:
@@ -302,7 +316,7 @@ class TemplateCoordinator:
                 risk_level=risk_level,
                 stage="payload_build",
             )
-            return
+            return True
         if not isinstance(payload, dict):
             self._record_plugin_tool_failure(
                 node,
@@ -313,11 +327,12 @@ class TemplateCoordinator:
                 risk_level=risk_level,
                 stage="payload_build",
             )
-            return
+            return True
 
         payload_copy = deepcopy(payload)
+        input_schema = getattr(tool, "input_schema", {}) or {"type": "object"}
         try:
-            _validate_plugin_tool_payload(getattr(tool, "input_schema", {}) or {"type": "object"}, payload_copy)
+            _validate_plugin_tool_payload(input_schema, payload_copy)
         except _PluginToolSchemaError as exc:
             self._record_plugin_tool_failure(
                 node,
@@ -328,7 +343,63 @@ class TemplateCoordinator:
                 risk_level=risk_level,
                 stage="schema_validation",
             )
-            return
+            return True
+        if runtime_tool_requires_gate(
+            risk_level=risk_level,
+            approval_action=getattr(tool, "approval_action", None),
+        ):
+            try:
+                payload_hash = _canonical_json_sha256(payload_copy)
+            except (TypeError, ValueError) as exc:
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=PLUGIN_TOOL_APPROVAL_PAYLOAD_HASH_FAILED,
+                    message=f"approval payload hash failed: {_safe_error_message(exc)}",
+                    risk_level=risk_level,
+                    stage="approval",
+                )
+                return False
+            try:
+                schema_hash = _canonical_json_sha256(input_schema)
+            except (TypeError, ValueError) as exc:
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=PLUGIN_TOOL_APPROVAL_SCHEMA_HASH_FAILED,
+                    message=f"approval schema hash failed: {_safe_error_message(exc)}",
+                    risk_level=risk_level,
+                    stage="approval",
+                )
+                return False
+            approval_action = runtime_tool_gate_action(
+                risk_level=risk_level,
+                tool_name=tool_name,
+                approval_action=getattr(tool, "approval_action", None),
+            )
+            request_id = f"plugin_tool_approval_{uuid.uuid4().hex}"
+            self._record_plugin_tool_approval_request(
+                node,
+                state,
+                tool_name=tool_name,
+                risk_level=risk_level,
+                approval_action=approval_action,
+                request_id=request_id,
+                workflow_run_id=workflow_run_id,
+                payload_hash=payload_hash,
+                schema_hash=schema_hash,
+                payload=payload_copy,
+            )
+            self._record_plugin_tool_interrupted(
+                node,
+                state,
+                tool_name=tool_name,
+                risk_level=risk_level,
+                approval_request_id=request_id,
+            )
+            return False
         try:
             output = tool.action(payload_copy)
         except Exception as exc:
@@ -341,7 +412,7 @@ class TemplateCoordinator:
                 risk_level=risk_level,
                 stage="action",
             )
-            return
+            return True
         try:
             _assert_strict_json_serializable(output)
             result = _sanitize_public_tool_result(output)
@@ -356,7 +427,7 @@ class TemplateCoordinator:
                 risk_level=risk_level,
                 stage="result_serialization",
             )
-            return
+            return True
         self._record_plugin_tool_completed(
             node,
             state,
@@ -364,6 +435,7 @@ class TemplateCoordinator:
             risk_level=risk_level,
             result=result,
         )
+        return True
 
     def _record_plugin_tool_completed(
         self,
@@ -447,6 +519,84 @@ class TemplateCoordinator:
             )
         )
         state.verification_notes.append(f"plugin_tool node {node.id} failed: {safe_code}: {summary}")
+
+    def _record_plugin_tool_approval_request(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        tool_name: str,
+        risk_level: str,
+        approval_action: str | None,
+        request_id: str,
+        workflow_run_id: str,
+        payload_hash: str,
+        schema_hash: str,
+        payload: dict[str, Any],
+    ) -> None:
+        request = {
+            "approval_action": approval_action,
+            "created_at": utc_now(),
+            "kind": PLUGIN_TOOL_APPROVAL_REQUEST_KIND,
+            "node_id": node.id,
+            "payload_hash": payload_hash,
+            "payload_summary": _summarize_plugin_tool_payload(payload),
+            "request_id": request_id,
+            "resume_supported": False,
+            "risk_level": risk_level,
+            "schema_hash": schema_hash,
+            "schema_validation_status": "valid",
+            "status": "pending",
+            "tool_name": tool_name,
+            "workflow_run_id": workflow_run_id,
+        }
+        state.action_results.append(_safe_json_dumps(request))
+        event = {
+            "time": utc_now(),
+            "agent": node.agent,
+            "kind": "approval_requested",
+            "message": f"plugin_tool node {node.id} requires approval",
+            "node_id": node.id,
+            "request_id": request_id,
+            "risk_level": risk_level,
+            "stage": node.id,
+            "status": "pending",
+            "tool_name": tool_name,
+        }
+        state.stage_events.append(event)
+        self._emit_progress(state, event)
+
+    def _record_plugin_tool_interrupted(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        tool_name: str,
+        risk_level: str,
+        approval_request_id: str,
+    ) -> None:
+        message = "Tool execution requires explicit approval; workflow stopped."
+        safe_code = _safe_error_code(PLUGIN_TOOL_APPROVAL_REQUIRED)
+        state.action_results.append(
+            _safe_json_dumps(
+                {
+                    "approval_request_id": approval_request_id,
+                    "error_code": safe_code,
+                    "error_message": _safe_error_message(message),
+                    "kind": PLUGIN_TOOL_RECORD_KIND,
+                    "node_id": node.id,
+                    "resume_supported": False,
+                    "risk_level": risk_level,
+                    "stage": "approval",
+                    "status": "interrupted",
+                    "tool_name": tool_name,
+                }
+            )
+        )
+        state.verification_notes.append(
+            f"plugin_tool node {node.id} interrupted pending approval request "
+            f"{approval_request_id}; resume is not supported"
+        )
 
     def _intake(self, state: AgentState) -> None:
         if state.routing_decision:
@@ -1428,6 +1578,32 @@ def _safe_error_message(value: Any, *, limit: int = PLUGIN_TOOL_ERROR_MESSAGE_LI
 
 def _safe_json_dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def _canonical_json_sha256(value: Any) -> str:
+    canonical = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _summarize_plugin_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    keys = []
+    for key in list(payload.keys())[:PLUGIN_TOOL_MAX_SUMMARY_KEYS]:
+        safe_key = _redact_sensitive_text(str(key))[:PLUGIN_TOOL_MAX_STRING_LENGTH]
+        keys.append(safe_key)
+    summary: dict[str, Any] = {
+        "key_count": len(payload),
+        "top_level_keys": keys,
+        "type": "object",
+    }
+    if len(payload) > PLUGIN_TOOL_MAX_SUMMARY_KEYS:
+        summary["truncated_keys"] = len(payload) - PLUGIN_TOOL_MAX_SUMMARY_KEYS
+    return summary
 
 
 def _assert_strict_json_serializable(value: Any) -> None:

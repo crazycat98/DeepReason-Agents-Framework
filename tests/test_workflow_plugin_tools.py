@@ -255,13 +255,14 @@ class WorkflowPluginToolTests(unittest.TestCase):
         self.assertEqual(record["error_code"], "ValueError")
 
     def test_not_executed_record_is_valid_json_envelope(self):
-        result = _run_tool(risk_level="medium")
+        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
+            result = _coordinator(root, tool_resolver=lambda name: _tool(name)).run("hello")
 
         record = _only_record(result)
         self.assertEqual(record["kind"], "plugin_tool_execution")
         self.assertEqual(record["status"], "not_executed")
-        self.assertEqual(record["stage"], "risk_gate")
-        self.assertEqual(record["error_code"], "approval_not_implemented")
+        self.assertEqual(record["stage"], "payload_build")
+        self.assertEqual(record["error_code"], "missing_payload_builder")
 
     def test_result_nan_is_not_serializable_success(self):
         result = _run_tool(action=lambda _payload: {"value": math.nan})
@@ -396,6 +397,13 @@ class WorkflowPluginToolTests(unittest.TestCase):
 
     def test_empty_risk_still_not_executed(self):
         self._assert_risk_not_executed("")
+
+    def test_none_risk_without_approval_action_executes(self):
+        calls = []
+        result = _run_tool(risk_level="none", action=lambda payload: calls.append(dict(payload)) or {"ok": True}, payload={"value": 1})
+
+        self.assertEqual(calls, [{"value": 1}])
+        self.assertEqual(_only_record(result)["status"], "completed")
 
     def test_low_risk_action_is_called_once(self):
         calls = []
@@ -594,8 +602,14 @@ class WorkflowPluginToolTests(unittest.TestCase):
 
         self.assertEqual(calls, [])
         record = _only_record(result)
-        self.assertEqual(record["status"], "not_executed")
-        self.assertEqual(record["error_code"], "approval_not_implemented")
+        if risk_level in {"medium", "high"}:
+            self.assertEqual(record["status"], "interrupted")
+            self.assertEqual(record["stage"], "approval")
+            self.assertEqual(record["error_code"], "approval_required")
+        else:
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["stage"], "risk_gate")
+            self.assertEqual(record["error_code"], "tool_risk_configuration_invalid")
 
 
 ROOT = Path(__file__).resolve().parents[1]
