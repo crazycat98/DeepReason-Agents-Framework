@@ -1,5 +1,7 @@
 import json
+import math
 import tempfile
+from collections import UserDict
 import unittest
 from pathlib import Path
 
@@ -18,6 +20,7 @@ class WorkflowPluginToolTests(unittest.TestCase):
         self.assertTrue(
             any("plugin_tool node tool_node has no local executor" in note for note in result.state.verification_notes)
         )
+        self.assertEqual(_plugin_records(result), [])
 
     def test_plugin_tool_resolver_is_lazy(self):
         calls = []
@@ -33,31 +36,373 @@ class WorkflowPluginToolTests(unittest.TestCase):
 
         self.assertEqual(calls, ["demo_tool"])
 
-    def test_low_risk_plugin_tool_executes(self):
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
-            result = _coordinator(
-                root,
-                tool_resolver=lambda name: _tool(name, action=lambda payload: {"ok": True}),
-                plugin_tool_payload_builder=lambda _n, _s: {"value": 1},
-            ).run("hello")
-
-        self.assertTrue(any("completed" in item and "demo_tool" in item for item in result.state.action_results))
-
-    def test_low_risk_tool_action_called_once(self):
+    def test_valid_payload_passes_tool_schema(self):
         calls = []
+        schema = _object_schema({"value": {"type": "integer"}}, required=["value"], additional=False)
 
         def action(payload):
-            calls.append(dict(payload))
+            calls.append(payload)
             return {"ok": True}
 
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
-            _coordinator(
-                root,
-                tool_resolver=lambda name: _tool(name, action=action),
-                plugin_tool_payload_builder=lambda _n, _s: {"value": 1},
-            ).run("hello")
+        result = _run_tool(schema=schema, payload={"value": 1}, action=action)
 
         self.assertEqual(calls, [{"value": 1}])
+        self.assertEqual(_only_record(result)["status"], "completed")
+
+    def test_required_field_missing_prevents_action(self):
+        calls = []
+        schema = _object_schema({"value": {"type": "integer"}}, required=["value"], additional=False)
+
+        result = _run_tool(schema=schema, payload={}, action=lambda payload: calls.append(payload))
+
+        self.assertEqual(calls, [])
+        record = _only_record(result)
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error_code"], "tool_payload_schema_invalid")
+        self.assertEqual(record["stage"], "schema_validation")
+
+    def test_additional_property_prevents_action(self):
+        calls = []
+        schema = _object_schema({"value": {"type": "integer"}}, required=["value"], additional=False)
+
+        result = _run_tool(schema=schema, payload={"value": 1, "extra": 2}, action=lambda payload: calls.append(payload))
+
+        self.assertEqual(calls, [])
+        self.assertEqual(_only_record(result)["error_code"], "tool_payload_schema_invalid")
+
+    def test_nested_object_schema_is_validated(self):
+        calls = []
+        schema = _object_schema(
+            {
+                "nested": _object_schema(
+                    {"name": {"type": "string", "minLength": 2}},
+                    required=["name"],
+                    additional=False,
+                )
+            },
+            required=["nested"],
+            additional=False,
+        )
+
+        result = _run_tool(schema=schema, payload={"nested": {"name": "x"}}, action=lambda payload: calls.append(payload))
+        mapping_result = _run_tool(
+            schema=schema,
+            payload={"nested": UserDict({"name": "ok"})},
+            action=lambda payload: calls.append(payload),
+        )
+
+        self.assertEqual(calls, [])
+        self.assertIn("$.nested.name", _only_record(result)["error_message"])
+        self.assertEqual(_only_record(mapping_result)["error_code"], "tool_payload_schema_invalid")
+
+    def test_array_items_are_validated(self):
+        calls = []
+        schema = _object_schema(
+            {"items": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 3}},
+            required=["items"],
+            additional=False,
+        )
+
+        result = _run_tool(schema=schema, payload={"items": [1, "two"]}, action=lambda payload: calls.append(payload))
+        tuple_result = _run_tool(schema=schema, payload={"items": (1, 2)}, action=lambda payload: calls.append(payload))
+
+        self.assertEqual(calls, [])
+        self.assertIn("$.items[1]", _only_record(result)["error_message"])
+        self.assertEqual(_only_record(tuple_result)["error_code"], "tool_payload_schema_invalid")
+
+    def test_bool_does_not_satisfy_integer_schema(self):
+        calls = []
+        schema = _object_schema({"value": {"type": "integer"}}, required=["value"], additional=False)
+
+        result = _run_tool(schema=schema, payload={"value": True}, action=lambda payload: calls.append(payload))
+
+        self.assertEqual(calls, [])
+        self.assertEqual(_only_record(result)["error_code"], "tool_payload_schema_invalid")
+
+    def test_bool_does_not_satisfy_number_schema(self):
+        calls = []
+        schema = _object_schema({"value": {"type": "number"}}, required=["value"], additional=False)
+
+        bool_result = _run_tool(schema=schema, payload={"value": False}, action=lambda payload: calls.append(payload))
+        string_result = _run_tool(schema=schema, payload={"value": "1.0"}, action=lambda payload: calls.append(payload))
+
+        self.assertEqual(calls, [])
+        self.assertEqual(_only_record(bool_result)["error_code"], "tool_payload_schema_invalid")
+        self.assertEqual(_only_record(string_result)["error_code"], "tool_payload_schema_invalid")
+
+    def test_non_finite_number_is_rejected(self):
+        for value in [math.nan, math.inf, -math.inf]:
+            with self.subTest(value=value):
+                calls = []
+                schema = _object_schema({"value": {"type": "number"}}, required=["value"], additional=False)
+
+                result = _run_tool(schema=schema, payload={"value": value}, action=lambda payload: calls.append(payload))
+
+                self.assertEqual(calls, [])
+                self.assertEqual(_only_record(result)["error_code"], "tool_payload_schema_invalid")
+
+    def test_enum_comparison_is_type_sensitive(self):
+        calls = []
+        schema = _object_schema({"value": {"type": "boolean", "enum": [1]}}, required=["value"], additional=False)
+
+        result = _run_tool(schema=schema, payload={"value": True}, action=lambda payload: calls.append(payload))
+
+        self.assertEqual(calls, [])
+        self.assertEqual(_only_record(result)["error_code"], "tool_payload_schema_invalid")
+
+    def test_const_comparison_is_type_sensitive(self):
+        calls = []
+        schema = _object_schema({"value": {"const": 1}}, required=["value"], additional=False)
+
+        result = _run_tool(schema=schema, payload={"value": True}, action=lambda payload: calls.append(payload))
+
+        self.assertEqual(calls, [])
+        self.assertEqual(_only_record(result)["error_code"], "tool_payload_schema_invalid")
+
+    def test_any_of_requires_one_matching_branch(self):
+        calls = []
+        schema = _object_schema(
+            {"value": {"anyOf": [{"type": "integer"}, {"type": "string", "minLength": 2}]}},
+            required=["value"],
+            additional=False,
+        )
+
+        valid = _run_tool(schema=schema, payload={"value": "ok"}, action=lambda payload: calls.append(payload) or {"ok": True})
+        invalid = _run_tool(schema=schema, payload={"value": False}, action=lambda payload: calls.append(payload))
+
+        self.assertEqual(_only_record(valid)["status"], "completed")
+        self.assertEqual(_only_record(invalid)["status"], "failed")
+        self.assertEqual(calls, [{"value": "ok"}])
+
+    def test_one_of_requires_exactly_one_matching_branch(self):
+        calls = []
+        schema = _object_schema(
+            {"value": {"oneOf": [{"type": "integer"}, {"type": "number"}]}},
+            required=["value"],
+            additional=False,
+        )
+
+        result = _run_tool(schema=schema, payload={"value": 1}, action=lambda payload: calls.append(payload))
+
+        self.assertEqual(calls, [])
+        self.assertEqual(_only_record(result)["error_code"], "tool_payload_schema_invalid")
+
+    def test_invalid_tool_schema_prevents_action(self):
+        calls = []
+        invalid_schemas = [
+            {"type": "object", "required": "value"},
+            {"type": "object", "required": ["value", "value"]},
+            {"type": "object", "properties": {"value": "integer"}},
+            {"type": "object", "properties": {"value": {"enum": []}}},
+            {"type": "object", "properties": {"value": {"type": "number", "minimum": 10, "maximum": 1}}},
+            {"type": "object", "properties": {"value": {"type": "string", "minLength": 3, "maxLength": 2}}},
+            {"type": "object", "properties": {"items": {"type": "array", "minItems": 3, "maxItems": 2}}},
+        ]
+
+        for schema in invalid_schemas:
+            with self.subTest(schema=schema):
+                result = _run_tool(schema=schema, payload={"value": 1, "items": [1, 2, 3]}, action=lambda payload: calls.append(payload))
+                self.assertEqual(_only_record(result)["error_code"], "tool_schema_invalid")
+
+        self.assertEqual(calls, [])
+
+    def test_unsupported_schema_keyword_fails_closed(self):
+        calls = []
+        result = _run_tool(schema={"type": "object", "patternProperties": {}}, payload={}, action=lambda payload: calls.append(payload))
+        nested_schema = _object_schema({"nested": {"type": "object", "patternProperties": {}}})
+        nested = _run_tool(schema=nested_schema, payload={"nested": {}}, action=lambda payload: calls.append(payload))
+
+        self.assertEqual(calls, [])
+        self.assertEqual(_only_record(result)["error_code"], "tool_schema_unsupported")
+        self.assertEqual(_only_record(nested)["error_code"], "tool_schema_unsupported")
+        self.assertEqual(_only_record(nested)["stage"], "schema_validation")
+
+    def test_schema_error_does_not_contain_field_value(self):
+        schema = _object_schema({"secret": {"type": "integer"}}, required=["secret"], additional=False)
+
+        result = _run_tool(schema=schema, payload={"secret": "patient-secret-value"})
+
+        trace = json.dumps(_only_record(result), ensure_ascii=False)
+        self.assertIn("$.secret", trace)
+        self.assertNotIn("patient-secret-value", trace)
+
+    def test_schema_validation_does_not_mutate_payload(self):
+        payload = {"nested": {"value": 1}}
+        schema = _object_schema({"nested": _object_schema({"value": {"type": "integer"}})}, required=["nested"])
+
+        _run_tool(schema=schema, payload=payload, action=lambda given: given["nested"].update(value=2) or {"ok": True})
+
+        self.assertEqual(payload, {"nested": {"value": 1}})
+
+    def test_completed_record_is_valid_json_envelope(self):
+        result = _run_tool(action=lambda _payload: {"ok": True})
+
+        record = _only_record(result)
+        self.assertEqual(record["kind"], "plugin_tool_execution")
+        self.assertEqual(record["node_id"], "tool_node")
+        self.assertEqual(record["tool_name"], "demo_tool")
+        self.assertEqual(record["risk_level"], "low")
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["result"], {"ok": True})
+
+    def test_failed_record_is_valid_json_envelope(self):
+        result = _run_tool(action=lambda _payload: _raise(ValueError("bad input")))
+
+        record = _only_record(result)
+        self.assertEqual(record["kind"], "plugin_tool_execution")
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["stage"], "action")
+        self.assertEqual(record["error_code"], "ValueError")
+
+    def test_not_executed_record_is_valid_json_envelope(self):
+        result = _run_tool(risk_level="medium")
+
+        record = _only_record(result)
+        self.assertEqual(record["kind"], "plugin_tool_execution")
+        self.assertEqual(record["status"], "not_executed")
+        self.assertEqual(record["stage"], "risk_gate")
+        self.assertEqual(record["error_code"], "approval_not_implemented")
+
+    def test_result_nan_is_not_serializable_success(self):
+        result = _run_tool(action=lambda _payload: {"value": math.nan})
+
+        record = _only_record(result)
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error_code"], "tool_result_not_json_serializable")
+        self.assertNotIn("result", record)
+
+    def test_result_infinity_is_not_serializable_success(self):
+        result = _run_tool(action=lambda _payload: {"value": math.inf})
+
+        self.assertEqual(_only_record(result)["error_code"], "tool_result_not_json_serializable")
+
+    def test_result_bytes_is_not_serializable_success(self):
+        result = _run_tool(action=lambda _payload: {"value": b"secret"})
+
+        self.assertEqual(_only_record(result)["error_code"], "tool_result_not_json_serializable")
+
+    def test_result_custom_object_is_not_serializable_success(self):
+        for value in [object(), {1, 2}, lambda: None]:
+            with self.subTest(value_type=type(value).__name__):
+                result = _run_tool(action=lambda _payload, item=value: {"value": item})
+                self.assertEqual(_only_record(result)["error_code"], "tool_result_not_json_serializable")
+
+    def test_serialization_failure_does_not_store_repr(self):
+        class SecretObject:
+            def __repr__(self):
+                return "SECRET_REPR"
+
+        result = _run_tool(action=lambda _payload: {"value": SecretObject()})
+
+        trace = json.dumps(_only_record(result), ensure_ascii=False)
+        self.assertNotIn("SECRET_REPR", trace)
+        self.assertNotIn("SecretObject", trace)
+
+    def test_input_echo_is_redacted_from_public_result(self):
+        raw = {"input_echo": {"secret": "value"}, "items": ["ok"]}
+
+        result = _run_tool(action=lambda _payload: raw)
+
+        self.assertEqual(raw, {"input_echo": {"secret": "value"}, "items": ["ok"]})
+        self.assertEqual(_only_record(result)["result"]["input_echo"], "[REDACTED]")
+
+    def test_missing_features_names_are_preserved(self):
+        result = _run_tool(action=lambda _payload: {"missing_features": ["tumor_size_cm", "afp_ng_ml"]})
+
+        self.assertEqual(_only_record(result)["result"]["missing_features"], ["tumor_size_cm", "afp_ng_ml"])
+
+    def test_features_used_names_are_preserved(self):
+        result = _run_tool(action=lambda _payload: {"features_used": ["tumor_size_cm", "afp_ng_ml"]})
+
+        self.assertEqual(_only_record(result)["result"]["features_used"], ["tumor_size_cm", "afp_ng_ml"])
+
+    def test_absolute_windows_path_is_redacted(self):
+        result = _run_tool(action=lambda _payload: {"artifact_id": "model-v1", "message": r"C:\Users\name\model.joblib"})
+
+        trace = json.dumps(_only_record(result), ensure_ascii=False)
+        self.assertIn("[REDACTED_PATH]", trace)
+        self.assertNotIn(r"C:\Users\name\model.joblib", trace)
+        self.assertIn("model-v1", trace)
+
+    def test_absolute_posix_path_is_redacted(self):
+        result = _run_tool(action=lambda _payload: {"message": "/home/name/project/model.joblib"})
+
+        trace = json.dumps(_only_record(result), ensure_ascii=False)
+        self.assertIn("[REDACTED_PATH]", trace)
+        self.assertNotIn("/home/name/project/model.joblib", trace)
+
+    def test_error_message_control_characters_are_removed(self):
+        result = _run_tool(action=lambda _payload: _raise(ValueError("bad\npath\tvalue\x00")))
+
+        message = _only_record(result)["error_message"]
+        self.assertNotIn("\n", message)
+        self.assertNotIn("\t", message)
+        self.assertNotIn("\x00", message)
+
+    def test_error_message_is_truncated(self):
+        result = _run_tool(action=lambda _payload: _raise(ValueError("x" * 400)))
+
+        self.assertLessEqual(len(_only_record(result)["error_message"]), 240)
+
+    def test_deep_result_is_depth_limited(self):
+        value = {"a": {"b": {"c": {"d": {"e": {"f": {"g": "secret"}}}}}}}
+
+        result = _run_tool(action=lambda _payload: value)
+
+        trace = json.dumps(_only_record(result), ensure_ascii=False)
+        self.assertIn("[TRUNCATED_DEPTH]", trace)
+        self.assertNotIn("secret", trace)
+
+    def test_large_list_is_item_limited(self):
+        result = _run_tool(action=lambda _payload: {"items": list(range(60))})
+
+        items = _only_record(result)["result"]["items"]
+        self.assertEqual(len(items), 51)
+        self.assertEqual(items[-1], "[TRUNCATED_ITEMS]")
+
+    def test_large_dict_is_item_limited(self):
+        result = _run_tool(action=lambda _payload: {"outer": {f"k{i}": i for i in range(60)}})
+
+        outer = _only_record(result)["result"]["outer"]
+        self.assertIn("[TRUNCATED_ITEMS]", outer)
+        self.assertEqual(outer["[TRUNCATED_ITEMS]"], 10)
+
+    def test_trace_does_not_store_payload(self):
+        payload = {"payload": {"secret": "patient-value"}, "safe": 1}
+
+        result = _run_tool(payload=payload, action=lambda given: {"input_echo": given, "ok": True})
+
+        trace = json.dumps(_only_record(result), ensure_ascii=False)
+        self.assertNotIn("patient-value", trace)
+        self.assertNotIn("safe\": 1", trace)
+        self.assertEqual(_only_record(result)["result"]["input_echo"], "[REDACTED]")
+
+    def test_domain_error_code_remains_available(self):
+        class DomainLikeError(Exception):
+            code = "domain_like_code"
+
+        result = _run_tool(action=lambda _payload: _raise(DomainLikeError("domain failed")))
+
+        self.assertEqual(_only_record(result)["error_code"], "domain_like_code")
+
+    def test_medium_risk_still_not_executed(self):
+        self._assert_risk_not_executed("medium")
+
+    def test_high_risk_tool_is_not_executed(self):
+        self._assert_risk_not_executed("high")
+
+    def test_unknown_risk_level_is_not_executed(self):
+        self._assert_risk_not_executed("critical-plus")
+
+    def test_empty_risk_still_not_executed(self):
+        self._assert_risk_not_executed("")
+
+    def test_low_risk_action_is_called_once(self):
+        calls = []
+        result = _run_tool(action=lambda payload: calls.append(dict(payload)) or {"ok": True}, payload={"value": 1})
+
+        self.assertEqual(calls, [{"value": 1}])
+        self.assertEqual(_only_record(result)["status"], "completed")
 
     def test_payload_builder_called_only_for_plugin_node(self):
         calls = []
@@ -93,12 +438,7 @@ class WorkflowPluginToolTests(unittest.TestCase):
             payload["nested"]["items"].append(2)
             return {"ok": True}
 
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
-            _coordinator(
-                root,
-                tool_resolver=lambda name: _tool(name, action=action),
-                plugin_tool_payload_builder=lambda _n, _s: original,
-            ).run("hello")
+        _run_tool(payload=original, action=action)
 
         self.assertEqual(original, {"nested": {"items": [1]}})
 
@@ -109,12 +449,7 @@ class WorkflowPluginToolTests(unittest.TestCase):
             copied["value"]["text"] = "after"
             return copied
 
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
-            _coordinator(
-                root,
-                tool_resolver=lambda name: _tool(name, action=action),
-                plugin_tool_payload_builder=lambda _n, _s: payload,
-            ).run("hello")
+        _run_tool(payload=payload, action=action)
 
         self.assertEqual(payload["value"]["text"], "before")
 
@@ -127,7 +462,9 @@ class WorkflowPluginToolTests(unittest.TestCase):
             ).run("hello")
 
         self.assertEqual(calls, [])
-        self.assertTrue(any("not_executed" in item and "missing_payload_builder" in item for item in result.state.action_results))
+        record = _only_record(result)
+        self.assertEqual(record["status"], "not_executed")
+        self.assertEqual(record["error_code"], "missing_payload_builder")
 
     def test_non_dict_payload_prevents_execution(self):
         calls = []
@@ -139,7 +476,7 @@ class WorkflowPluginToolTests(unittest.TestCase):
             ).run("hello")
 
         self.assertEqual(calls, [])
-        self.assertTrue(any("failed" in item and "invalid_payload" in item for item in result.state.action_results))
+        self.assertEqual(_only_record(result)["error_code"], "invalid_payload")
 
     def test_unknown_tool_resolution_fails_safely(self):
         with _workspace_with_workflow([_plugin_node("tool_node", "missing_tool")]) as root:
@@ -149,7 +486,7 @@ class WorkflowPluginToolTests(unittest.TestCase):
                 plugin_tool_payload_builder=lambda _n, _s: {},
             ).run("hello")
 
-        self.assertTrue(any("failed" in item and "KeyError" in item for item in result.state.action_results))
+        self.assertEqual(_only_record(result)["error_code"], "KeyError")
 
     def test_resolver_exception_is_recorded(self):
         with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
@@ -159,7 +496,9 @@ class WorkflowPluginToolTests(unittest.TestCase):
                 plugin_tool_payload_builder=lambda _n, _s: {},
             ).run("hello")
 
-        self.assertTrue(any("resolver failed" in item and "RuntimeError" in item for item in result.state.action_results))
+        record = _only_record(result)
+        self.assertEqual(record["stage"], "resolve")
+        self.assertEqual(record["error_code"], "RuntimeError")
 
     def test_resolved_tool_name_must_match_handler(self):
         calls = []
@@ -171,62 +510,7 @@ class WorkflowPluginToolTests(unittest.TestCase):
             ).run("hello")
 
         self.assertEqual(calls, [])
-        self.assertTrue(any("tool_name_mismatch" in item for item in result.state.action_results))
-
-    def test_medium_risk_tool_is_not_executed(self):
-        self._assert_risk_not_executed("medium")
-
-    def test_high_risk_tool_is_not_executed(self):
-        self._assert_risk_not_executed("high")
-
-    def test_unknown_risk_level_is_not_executed(self):
-        self._assert_risk_not_executed("critical-plus")
-        self._assert_risk_not_executed("")
-
-    def test_tool_exception_is_recorded(self):
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
-            result = _coordinator(
-                root,
-                tool_resolver=lambda name: _tool(name, action=lambda _payload: (_raise(ValueError("bad input")))),
-                plugin_tool_payload_builder=lambda _n, _s: {},
-            ).run("hello")
-
-        self.assertTrue(any("ValueError" in item and "tool action failed" in item for item in result.state.action_results))
-
-    def test_domain_error_code_is_preserved_generically(self):
-        class DomainLikeError(Exception):
-            code = "domain_like_code"
-
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
-            result = _coordinator(
-                root,
-                tool_resolver=lambda name: _tool(name, action=lambda _payload: (_raise(DomainLikeError("domain failed")))),
-                plugin_tool_payload_builder=lambda _n, _s: {},
-            ).run("hello")
-
-        self.assertTrue(any("domain_like_code" in item for item in result.state.action_results))
-
-    def test_json_serializable_result_is_recorded(self):
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
-            result = _coordinator(
-                root,
-                tool_resolver=lambda name: _tool(name, action=lambda _payload: {"items": [2, 1], "ok": True}),
-                plugin_tool_payload_builder=lambda _n, _s: {},
-            ).run("hello")
-
-        joined = "\n".join(result.state.action_results)
-        self.assertIn('"items": [2, 1]', joined)
-        self.assertIn('"ok": true', joined)
-
-    def test_unserializable_result_is_failed(self):
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
-            result = _coordinator(
-                root,
-                tool_resolver=lambda name: _tool(name, action=lambda _payload: {"bad": object()}),
-                plugin_tool_payload_builder=lambda _n, _s: {},
-            ).run("hello")
-
-        self.assertTrue(any("failed" in item and "unserializable_tool_result" in item for item in result.state.action_results))
+        self.assertEqual(_only_record(result)["error_code"], "tool_name_mismatch")
 
     def test_action_result_contains_node_id_and_tool_name(self):
         with _workspace_with_workflow([_plugin_node("node_x", "demo_tool")]) as root:
@@ -236,37 +520,34 @@ class WorkflowPluginToolTests(unittest.TestCase):
                 plugin_tool_payload_builder=lambda _n, _s: {},
             ).run("hello")
 
-        self.assertTrue(any("node_x" in item and "demo_tool" in item for item in result.state.action_results))
+        record = _only_record(result)
+        self.assertEqual(record["node_id"], "node_x")
+        self.assertEqual(record["tool_name"], "demo_tool")
 
-    def test_trace_does_not_contain_full_payload(self):
-        payload = {"features": {"tumor_size_cm": 4.2, "afp_ng_ml": 100.0}}
+    def test_hcc_feature_completeness_result_remains_useful(self):
+        features = {
+            "tumor_size_cm": 3.1,
+            "afp_ng_ml": 25.0,
+            "portal_vein_invasion": False,
+        }
+        tool = create_hcc_feature_completeness_tool()
 
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
+        with _workspace_with_workflow([_plugin_node("hcc_features", tool.name)]) as root:
             result = _coordinator(
                 root,
-                tool_resolver=lambda name: _tool(name, action=lambda given: {"complete": True, "features": given["features"]}),
-                plugin_tool_payload_builder=lambda _n, _s: payload,
-            ).run("hello")
+                tool_resolver=lambda name: tool if name == tool.name else _raise(KeyError(name)),
+                plugin_tool_payload_builder=lambda _n, _s: {"features": features},
+            ).run("check HCC features")
 
-        trace = "\n".join(result.state.action_results + result.state.verification_notes)
-        self.assertIn("<redacted>", trace)
-        self.assertNotIn("tumor_size_cm", trace)
-        self.assertNotIn("afp_ng_ml", trace)
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
-            result = _coordinator(
-                root,
-                tool_resolver=lambda name: _tool(
-                    name,
-                    action=lambda _payload: (_raise(ValueError(r"C:\secret\models\manifest.json failed"))),
-                ),
-                plugin_tool_payload_builder=lambda _n, _s: {},
-            ).run("hello")
+        record = _only_record(result)
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["node_id"], "hcc_features")
+        self.assertFalse(record["result"]["complete"])
+        self.assertIn("missing_features", record["result"])
+        self.assertIn("radiomics_entropy", record["result"]["missing_features"])
+        self.assertEqual(record["result"]["features"], "[REDACTED]")
 
-        trace = "\n".join(result.state.action_results + result.state.verification_notes)
-        self.assertIn("<redacted>", trace)
-        self.assertNotIn(r"C:\secret\models\manifest.json", trace)
-
-    def test_workflow_does_not_hardcode_hcc_tool_names(self):
+    def test_workflow_module_contains_no_hcc_tool_name(self):
         workflow_source = (ROOT / "src" / "reasoning_agent_template" / "workflow.py").read_text(encoding="utf-8")
 
         self.assertNotIn("hcc_check_feature_completeness", workflow_source)
@@ -307,38 +588,14 @@ class WorkflowPluginToolTests(unittest.TestCase):
         self.assertEqual(result.state.current_stage, "respond")
         self.assertEqual(result.stage_trace[-1], "respond")
 
-    def test_hcc_feature_completeness_tool_executes_through_workflow(self):
-        features = {
-            "tumor_size_cm": 3.1,
-            "afp_ng_ml": 25.0,
-            "portal_vein_invasion": False,
-        }
-        tool = create_hcc_feature_completeness_tool()
-
-        with _workspace_with_workflow([_plugin_node("hcc_features", tool.name)]) as root:
-            result = _coordinator(
-                root,
-                tool_resolver=lambda name: tool if name == tool.name else _raise(KeyError(name)),
-                plugin_tool_payload_builder=lambda _n, _s: {"features": features},
-            ).run("check HCC features")
-
-        trace = "\n".join(result.state.action_results)
-        self.assertIn("hcc_features", trace)
-        self.assertIn(tool.name, trace)
-        self.assertIn('"complete": false', trace)
-        self.assertIn("missing_features", trace)
-
     def _assert_risk_not_executed(self, risk_level):
         calls = []
-        with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
-            result = _coordinator(
-                root,
-                tool_resolver=lambda name: _tool(name, risk_level=risk_level, action=lambda payload: calls.append(payload)),
-                plugin_tool_payload_builder=lambda _n, _s: {"value": 1},
-            ).run("hello")
+        result = _run_tool(risk_level=risk_level, action=lambda payload: calls.append(payload), payload={"value": 1})
 
         self.assertEqual(calls, [])
-        self.assertTrue(any("not_executed" in item and "approval_not_implemented" in item for item in result.state.action_results))
+        record = _only_record(result)
+        self.assertEqual(record["status"], "not_executed")
+        self.assertEqual(record["error_code"], "approval_not_implemented")
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -350,15 +607,54 @@ def _coordinator(root, **kwargs):
     return TemplateCoordinator(config=config, workspace_root=root, **kwargs)
 
 
-def _tool(name, *, risk_level="low", action=None):
+def _tool(name, *, risk_level="low", action=None, input_schema=None):
     return RuntimeTool(
         name=name,
         description=f"Fake tool {name}.",
         action=action or (lambda _payload: {"ok": True}),
         risk_level=risk_level,
         approval_action=None,
-        input_schema={"type": "object"},
+        input_schema=input_schema or {"type": "object"},
     )
+
+
+def _run_tool(*, schema=None, payload=None, action=None, risk_level="low"):
+    with _workspace_with_workflow([_plugin_node("tool_node", "demo_tool")]) as root:
+        return _coordinator(
+            root,
+            tool_resolver=lambda name: _tool(name, risk_level=risk_level, action=action, input_schema=schema),
+            plugin_tool_payload_builder=lambda _n, _s: {} if payload is None else payload,
+        ).run("hello")
+
+
+def _object_schema(properties, *, required=None, additional=True):
+    schema = {
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": additional,
+    }
+    if required is not None:
+        schema["required"] = list(required)
+    return schema
+
+
+def _plugin_records(result):
+    records = []
+    for item in result.state.action_results:
+        try:
+            parsed = json.loads(item)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and parsed.get("kind") == "plugin_tool_execution":
+            records.append(parsed)
+    return records
+
+
+def _only_record(result):
+    records = _plugin_records(result)
+    if len(records) != 1:
+        raise AssertionError(f"expected one plugin record, got {records!r}; action_results={result.state.action_results!r}")
+    return records[0]
 
 
 def _plugin_node(node_id, handler):

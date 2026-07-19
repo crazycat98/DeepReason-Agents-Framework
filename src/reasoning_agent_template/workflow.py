@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -82,6 +83,51 @@ PROTECTED_ACTION_TERMS = {
     "绕过权限",
 }
 
+PLUGIN_TOOL_RECORD_KIND = "plugin_tool_execution"
+PLUGIN_TOOL_MAX_RESULT_DEPTH = 6
+PLUGIN_TOOL_MAX_COLLECTION_ITEMS = 50
+PLUGIN_TOOL_MAX_STRING_LENGTH = 512
+PLUGIN_TOOL_ERROR_MESSAGE_LIMIT = 240
+PLUGIN_TOOL_SUPPORTED_SCHEMA_KEYWORDS = {
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "enum",
+    "const",
+    "anyOf",
+    "oneOf",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+}
+PLUGIN_TOOL_ANNOTATION_SCHEMA_KEYWORDS = {"title", "description", "$schema"}
+PLUGIN_TOOL_ALLOWED_SCHEMA_TYPES = {"object", "array", "string", "boolean", "integer", "number", "null"}
+PLUGIN_TOOL_REDACTED = "[REDACTED]"
+PLUGIN_TOOL_REDACTED_PATH = "[REDACTED_PATH]"
+PLUGIN_TOOL_SENSITIVE_RESULT_KEYS = {
+    "payload",
+    "raw_input",
+    "input",
+    "input_echo",
+    "features",
+    "patient",
+    "patient_data",
+    "case",
+    "case_data",
+    "model_path",
+    "artifact_path",
+    "manifest_path",
+    "trusted_root",
+    "root_path",
+    "file_path",
+    "binary",
+    "model_binary",
+}
 
 class TemplateCoordinator:
     """Deterministic implementation of the template's required state path."""
@@ -174,6 +220,8 @@ class TemplateCoordinator:
                 tool_name=tool_name,
                 code="missing_handler",
                 message="plugin_tool node must declare a handler",
+                risk_level="",
+                stage="resolve",
             )
             return
         if self.tool_resolver is None:
@@ -188,6 +236,8 @@ class TemplateCoordinator:
                 tool_name=tool_name,
                 code=_error_code(exc),
                 message=f"tool resolver failed: {_safe_error_message(exc)}",
+                risk_level="",
+                stage="resolve",
             )
             return
         if not _is_runtime_tool_like(tool):
@@ -197,6 +247,8 @@ class TemplateCoordinator:
                 tool_name=tool_name,
                 code="invalid_tool",
                 message="tool resolver returned an object without the RuntimeTool interface",
+                risk_level="",
+                stage="resolve",
             )
             return
         if tool.name != tool_name:
@@ -205,7 +257,9 @@ class TemplateCoordinator:
                 state,
                 tool_name=tool_name,
                 code="tool_name_mismatch",
-                message=f"resolved tool name {tool.name!r} does not match handler",
+                message="resolved tool name does not match handler",
+                risk_level="",
+                stage="resolve",
             )
             return
 
@@ -221,6 +275,8 @@ class TemplateCoordinator:
                     f"plugin_tool risk_level={risk_level!r} requires a later "
                     "approval/interruption mechanism"
                 ),
+                risk_level=risk_level,
+                stage="risk_gate",
             )
             return
         if self.plugin_tool_payload_builder is None:
@@ -230,6 +286,8 @@ class TemplateCoordinator:
                 tool_name=tool_name,
                 code="missing_payload_builder",
                 message="plugin_tool payload builder is required before executing a tool",
+                risk_level=risk_level,
+                stage="payload_build",
             )
             return
         try:
@@ -241,6 +299,8 @@ class TemplateCoordinator:
                 tool_name=tool_name,
                 code=_error_code(exc),
                 message=f"payload builder failed: {_safe_error_message(exc)}",
+                risk_level=risk_level,
+                stage="payload_build",
             )
             return
         if not isinstance(payload, dict):
@@ -250,10 +310,25 @@ class TemplateCoordinator:
                 tool_name=tool_name,
                 code="invalid_payload",
                 message="plugin_tool payload builder must return a dict",
+                risk_level=risk_level,
+                stage="payload_build",
             )
             return
 
         payload_copy = deepcopy(payload)
+        try:
+            _validate_plugin_tool_payload(getattr(tool, "input_schema", {}) or {"type": "object"}, payload_copy)
+        except _PluginToolSchemaError as exc:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=exc.code,
+                message=str(exc),
+                risk_level=risk_level,
+                stage="schema_validation",
+            )
+            return
         try:
             output = tool.action(payload_copy)
         except Exception as exc:
@@ -263,21 +338,53 @@ class TemplateCoordinator:
                 tool_name=tool_name,
                 code=_error_code(exc),
                 message=f"tool action failed: {_safe_error_message(exc)}",
+                risk_level=risk_level,
+                stage="action",
             )
             return
         try:
-            result = _safe_json_dumps(_redact_tool_trace_value(output))
-        except TypeError as exc:
+            _assert_strict_json_serializable(output)
+            result = _sanitize_public_tool_result(output)
+            _safe_json_dumps(result)
+        except (TypeError, ValueError) as exc:
             self._record_plugin_tool_failure(
                 node,
                 state,
                 tool_name=tool_name,
-                code="unserializable_tool_result",
+                code="tool_result_not_json_serializable",
                 message=f"tool returned a non-JSON-serializable result: {_safe_error_message(exc)}",
+                risk_level=risk_level,
+                stage="result_serialization",
             )
             return
+        self._record_plugin_tool_completed(
+            node,
+            state,
+            tool_name=tool_name,
+            risk_level=risk_level,
+            result=result,
+        )
+
+    def _record_plugin_tool_completed(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        tool_name: str,
+        risk_level: str,
+        result: Any,
+    ) -> None:
         state.action_results.append(
-            f"plugin_tool node {node.id} tool {tool_name} completed result {result}"
+            _safe_json_dumps(
+                {
+                    "kind": PLUGIN_TOOL_RECORD_KIND,
+                    "node_id": node.id,
+                    "result": result,
+                    "risk_level": risk_level,
+                    "status": "completed",
+                    "tool_name": tool_name,
+                }
+            )
         )
         state.verification_notes.append(f"plugin_tool node {node.id} completed tool {tool_name}")
 
@@ -289,13 +396,27 @@ class TemplateCoordinator:
         tool_name: str,
         code: str,
         message: str,
+        risk_level: str,
+        stage: str,
     ) -> None:
         summary = _safe_error_message(message)
+        safe_code = _safe_error_code(code)
         state.action_results.append(
-            f"plugin_tool node {node.id} tool {tool_name} not_executed code={code} message={summary}"
+            _safe_json_dumps(
+                {
+                    "error_code": safe_code,
+                    "error_message": summary,
+                    "kind": PLUGIN_TOOL_RECORD_KIND,
+                    "node_id": node.id,
+                    "risk_level": risk_level,
+                    "stage": stage,
+                    "status": "not_executed",
+                    "tool_name": tool_name,
+                }
+            )
         )
         state.verification_notes.append(
-            f"plugin_tool node {node.id} not executed: {code}: {summary}"
+            f"plugin_tool node {node.id} not executed: {safe_code}: {summary}"
         )
 
     def _record_plugin_tool_failure(
@@ -306,12 +427,26 @@ class TemplateCoordinator:
         tool_name: str,
         code: str,
         message: str,
+        risk_level: str,
+        stage: str,
     ) -> None:
         summary = _safe_error_message(message)
+        safe_code = _safe_error_code(code)
         state.action_results.append(
-            f"plugin_tool node {node.id} tool {tool_name} failed code={code} message={summary}"
+            _safe_json_dumps(
+                {
+                    "error_code": safe_code,
+                    "error_message": summary,
+                    "kind": PLUGIN_TOOL_RECORD_KIND,
+                    "node_id": node.id,
+                    "risk_level": risk_level,
+                    "stage": stage,
+                    "status": "failed",
+                    "tool_name": tool_name,
+                }
+            )
         )
-        state.verification_notes.append(f"plugin_tool node {node.id} failed: {code}: {summary}")
+        state.verification_notes.append(f"plugin_tool node {node.id} failed: {safe_code}: {summary}")
 
     def _intake(self, state: AgentState) -> None:
         if state.routing_decision:
@@ -1043,12 +1178,248 @@ def _is_runtime_tool_like(value: Any) -> bool:
     )
 
 
+class _PluginToolSchemaError(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _validate_plugin_tool_payload(schema: dict[str, Any], payload: dict[str, Any]) -> None:
+    _validate_plugin_tool_schema(schema, "$schema")
+    try:
+        _validate_json_value(schema, payload, "$")
+    except _PluginToolSchemaError as exc:
+        if exc.code in {"tool_schema_invalid", "tool_schema_unsupported"}:
+            raise
+        raise _PluginToolSchemaError("tool_payload_schema_invalid", str(exc)) from exc
+
+
+def _validate_plugin_tool_schema(schema: Any, path: str) -> None:
+    if not isinstance(schema, dict):
+        raise _PluginToolSchemaError("tool_schema_invalid", f"{path} must be an object")
+    for key in schema:
+        if key in PLUGIN_TOOL_SUPPORTED_SCHEMA_KEYWORDS or key in PLUGIN_TOOL_ANNOTATION_SCHEMA_KEYWORDS:
+            continue
+        raise _PluginToolSchemaError("tool_schema_unsupported", f"unsupported schema keyword at {path}.{key}")
+
+    schema_type = schema.get("type")
+    if schema_type is not None:
+        if not isinstance(schema_type, str) or schema_type not in PLUGIN_TOOL_ALLOWED_SCHEMA_TYPES:
+            raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.type must be a supported JSON type")
+
+    properties = schema.get("properties")
+    if properties is not None:
+        if not isinstance(properties, dict):
+            raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.properties must be an object")
+        for key, child in properties.items():
+            if not isinstance(key, str):
+                raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.properties keys must be strings")
+            _validate_plugin_tool_schema(child, f"{path}.properties.{key}")
+
+    required = schema.get("required")
+    if required is not None:
+        if not isinstance(required, list) or any(not isinstance(item, str) for item in required):
+            raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.required must be a list of strings")
+        if len(set(required)) != len(required):
+            raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.required must not contain duplicate fields")
+
+    additional = schema.get("additionalProperties")
+    if additional is not None and not isinstance(additional, bool):
+        _validate_plugin_tool_schema(additional, f"{path}.additionalProperties")
+
+    items = schema.get("items")
+    if items is not None:
+        _validate_plugin_tool_schema(items, f"{path}.items")
+
+    for key in ("anyOf", "oneOf"):
+        branches = schema.get(key)
+        if branches is None:
+            continue
+        if not isinstance(branches, list) or not branches:
+            raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.{key} must be a non-empty list")
+        for index, branch in enumerate(branches):
+            _validate_plugin_tool_schema(branch, f"{path}.{key}[{index}]")
+
+    for key in ("minimum", "maximum"):
+        if key in schema and not _is_json_number(schema[key]):
+            raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.{key} must be a finite number")
+
+    for key in ("minLength", "maxLength", "minItems", "maxItems"):
+        if key in schema and not _is_non_negative_integer(schema[key]):
+            raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.{key} must be a non-negative integer")
+
+    if "enum" in schema:
+        if not isinstance(schema["enum"], list) or not schema["enum"]:
+            raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.enum must be a non-empty list")
+
+    _validate_schema_bounds(schema, path)
+
+
+def _validate_schema_bounds(schema: dict[str, Any], path: str) -> None:
+    minimum = schema.get("minimum")
+    maximum = schema.get("maximum")
+    if minimum is not None and maximum is not None and minimum > maximum:
+        raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.minimum must not exceed maximum")
+    min_length = schema.get("minLength")
+    max_length = schema.get("maxLength")
+    if min_length is not None and max_length is not None and min_length > max_length:
+        raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.minLength must not exceed maxLength")
+    min_items = schema.get("minItems")
+    max_items = schema.get("maxItems")
+    if min_items is not None and max_items is not None and min_items > max_items:
+        raise _PluginToolSchemaError("tool_schema_invalid", f"{path}.minItems must not exceed maxItems")
+
+
+def _validate_json_value(schema: dict[str, Any], value: Any, path: str) -> None:
+    if "anyOf" in schema:
+        if not any(_schema_branch_accepts(branch, value, path) for branch in schema["anyOf"]):
+            raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} does not match any allowed schema branch")
+    if "oneOf" in schema:
+        matches = sum(1 for branch in schema["oneOf"] if _schema_branch_accepts(branch, value, path))
+        if matches != 1:
+            raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} must match exactly one schema branch")
+
+    if "const" in schema and not _json_values_equal(value, schema["const"]):
+        raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} does not match required constant")
+    if "enum" in schema and not any(_json_values_equal(value, option) for option in schema["enum"]):
+        raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} is not one of the allowed values")
+
+    schema_type = schema.get("type")
+    if schema_type is not None:
+        _validate_json_type(schema_type, value, path)
+
+    if schema_type == "object" or (schema_type is None and isinstance(value, dict)):
+        _validate_object_value(schema, value, path)
+    if schema_type == "array" or (schema_type is None and isinstance(value, list)):
+        _validate_array_value(schema, value, path)
+    if isinstance(value, str):
+        _validate_string_bounds(schema, value, path)
+    if _is_json_number(value):
+        _validate_number_bounds(schema, value, path)
+
+
+def _schema_branch_accepts(schema: dict[str, Any], value: Any, path: str) -> bool:
+    try:
+        _validate_json_value(schema, value, path)
+    except _PluginToolSchemaError:
+        return False
+    return True
+
+
+def _validate_json_type(schema_type: str, value: Any, path: str) -> None:
+    if schema_type == "object":
+        valid = isinstance(value, dict)
+    elif schema_type == "array":
+        valid = isinstance(value, list)
+    elif schema_type == "string":
+        valid = isinstance(value, str)
+    elif schema_type == "boolean":
+        valid = isinstance(value, bool)
+    elif schema_type == "integer":
+        valid = isinstance(value, int) and not isinstance(value, bool)
+    elif schema_type == "number":
+        valid = _is_json_number(value)
+    elif schema_type == "null":
+        valid = value is None
+    else:
+        raise _PluginToolSchemaError("tool_schema_invalid", f"{path} uses an unsupported type")
+    if not valid:
+        raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} must be {schema_type}")
+
+
+def _validate_object_value(schema: dict[str, Any], value: Any, path: str) -> None:
+    if not isinstance(value, dict):
+        return
+    properties = schema.get("properties", {})
+    required = schema.get("required", [])
+    additional = schema.get("additionalProperties", True)
+    for key in required:
+        if key not in value:
+            raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path}.{key} is required")
+    for key, item in value.items():
+        if not isinstance(key, str):
+            raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} object keys must be strings")
+        child_path = f"{path}.{key}" if path != "$" else f"$.{key}"
+        if key in properties:
+            _validate_json_value(properties[key], item, child_path)
+            continue
+        if additional is False:
+            raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{child_path} is not allowed")
+        if isinstance(additional, dict):
+            _validate_json_value(additional, item, child_path)
+
+
+def _validate_array_value(schema: dict[str, Any], value: Any, path: str) -> None:
+    if not isinstance(value, list):
+        return
+    min_items = schema.get("minItems")
+    max_items = schema.get("maxItems")
+    if min_items is not None and len(value) < min_items:
+        raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} must contain at least {min_items} items")
+    if max_items is not None and len(value) > max_items:
+        raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} must contain at most {max_items} items")
+    items_schema = schema.get("items")
+    if items_schema is not None:
+        for index, item in enumerate(value):
+            _validate_json_value(items_schema, item, f"{path}[{index}]")
+
+
+def _validate_string_bounds(schema: dict[str, Any], value: str, path: str) -> None:
+    min_length = schema.get("minLength")
+    max_length = schema.get("maxLength")
+    if min_length is not None and len(value) < min_length:
+        raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} must contain at least {min_length} characters")
+    if max_length is not None and len(value) > max_length:
+        raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} must contain at most {max_length} characters")
+
+
+def _validate_number_bounds(schema: dict[str, Any], value: int | float, path: str) -> None:
+    minimum = schema.get("minimum")
+    maximum = schema.get("maximum")
+    if minimum is not None and value < minimum:
+        raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} is below minimum")
+    if maximum is not None and value > maximum:
+        raise _PluginToolSchemaError("tool_payload_schema_invalid", f"{path} is above maximum")
+
+
+def _is_json_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_non_negative_integer(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _json_values_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if left is None or right is None:
+        return left is None and right is None
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return not isinstance(left, bool) and not isinstance(right, bool) and left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_json_values_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_json_values_equal(left[key], right[key]) for key in left)
+    return left == right
+
+
 def _error_code(exc: Exception) -> str:
     code = getattr(exc, "code", exc.__class__.__name__)
-    return str(code or exc.__class__.__name__)
+    return _safe_error_code(code or exc.__class__.__name__)
 
 
-def _safe_error_message(value: Any, *, limit: int = 240) -> str:
+def _safe_error_code(value: Any) -> str:
+    text = _redact_sensitive_text("" if value is None else str(value))
+    text = re.sub(r"[^A-Za-z0-9_.:-]+", "_", text).strip("_.:-")
+    if not text:
+        return "error"
+    return text[:80]
+
+
+def _safe_error_message(value: Any, *, limit: int = PLUGIN_TOOL_ERROR_MESSAGE_LIMIT) -> str:
     text = _redact_sensitive_text(" ".join(str(value).split()))
     if len(text) <= limit:
         return text
@@ -1056,57 +1427,75 @@ def _safe_error_message(value: Any, *, limit: int = 240) -> str:
 
 
 def _safe_json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
 
 
-def _redact_tool_trace_value(value: Any) -> Any:
-    if isinstance(value, dict):
-        redacted: dict[str, Any] = {}
-        for key, item in value.items():
-            text_key = str(key)
-            if _should_redact_tool_trace_key(text_key):
-                redacted[text_key] = "<redacted>"
-            else:
-                redacted[text_key] = _redact_tool_trace_value(item)
-        return redacted
-    if isinstance(value, list):
-        return [_redact_tool_trace_value(item) for item in value]
+def _assert_strict_json_serializable(value: Any) -> None:
+    try:
+        _safe_json_dumps(value)
+    except (TypeError, ValueError) as exc:
+        raise TypeError("tool result is not JSON serializable") from exc
+
+
+def _sanitize_public_tool_result(value: Any, *, depth: int = 0) -> Any:
+    if depth >= PLUGIN_TOOL_MAX_RESULT_DEPTH:
+        return "[TRUNCATED_DEPTH]"
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise TypeError("non-finite float is not JSON serializable")
+        return value
     if isinstance(value, str):
-        return _redact_sensitive_text(value)
-    return value
+        return _limit_public_string(_redact_sensitive_text(value))
+    if isinstance(value, list):
+        sanitized = [
+            _sanitize_public_tool_result(item, depth=depth + 1)
+            for item in value[:PLUGIN_TOOL_MAX_COLLECTION_ITEMS]
+        ]
+        if len(value) > PLUGIN_TOOL_MAX_COLLECTION_ITEMS:
+            sanitized.append("[TRUNCATED_ITEMS]")
+        return sanitized
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        items = list(value.items())
+        for key, item in items[:PLUGIN_TOOL_MAX_COLLECTION_ITEMS]:
+            if not isinstance(key, str):
+                raise TypeError("JSON object keys must be strings")
+            if _should_redact_tool_trace_key(key):
+                sanitized[key] = PLUGIN_TOOL_REDACTED
+            else:
+                sanitized[key] = _sanitize_public_tool_result(item, depth=depth + 1)
+        if len(items) > PLUGIN_TOOL_MAX_COLLECTION_ITEMS:
+            sanitized["[TRUNCATED_ITEMS]"] = len(items) - PLUGIN_TOOL_MAX_COLLECTION_ITEMS
+        return sanitized
+    raise TypeError("tool result contains a non-JSON-serializable value")
+
+
+def _limit_public_string(value: str) -> str:
+    if len(value) <= PLUGIN_TOOL_MAX_STRING_LENGTH:
+        return value
+    return value[: PLUGIN_TOOL_MAX_STRING_LENGTH - 3] + "..."
 
 
 def _should_redact_tool_trace_key(key: str) -> bool:
-    normalized = key.lower()
-    sensitive_names = {
-        "payload",
-        "input",
-        "inputs",
-        "features",
-        "case",
-        "case_input",
-        "model",
-        "binary",
-        "artifact_bytes",
-        "path",
-        "root",
-        "artifact",
-        "manifest",
-        "patient",
-        "manifest_path",
-        "artifact_path",
-        "trusted_root",
-        "workspace_root",
-    }
-    return normalized in sensitive_names or any(
-        marker in normalized
-        for marker in ("path", "root", "artifact", "manifest", "patient", "case")
-    )
+    return _normalize_tool_trace_key(key) in PLUGIN_TOOL_SENSITIVE_RESULT_KEYS
+
+
+def _normalize_tool_trace_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_")
 
 
 def _redact_sensitive_text(value: str) -> str:
-    return re.sub(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/][^\s'\"]+|\\\\[^\s'\"]+)", "<redacted>", value)
-
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", value)
+    redacted = re.sub(
+        r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/][^\s'\"]+|\\\\[^\s'\"]+|/(?:home|users|var|tmp|etc|opt|srv|mnt|Volumes)/[^\s'\"]+)",
+        PLUGIN_TOOL_REDACTED_PATH,
+        cleaned,
+    )
+    return " ".join(redacted.split())
 
 def _normalized_strictness(value: str) -> str:
     normalized = value.lower().strip()
