@@ -94,9 +94,17 @@ PROTECTED_ACTION_TERMS = {
 
 PLUGIN_TOOL_RECORD_KIND = "plugin_tool_execution"
 PLUGIN_TOOL_APPROVAL_REQUEST_KIND = "plugin_tool_approval_request"
+PLUGIN_TOOL_APPROVAL_DECISION_KIND = "plugin_tool_approval_decision"
 PLUGIN_TOOL_APPROVAL_REQUIRED = "approval_required"
+PLUGIN_TOOL_APPROVAL_DENIED = "approval_denied"
+PLUGIN_TOOL_APPROVAL_RESOLVER_FAILED = "approval_resolver_failed"
+PLUGIN_TOOL_APPROVAL_DECISION_INVALID = "approval_decision_invalid"
+PLUGIN_TOOL_APPROVAL_BINDING_MISMATCH = "approval_decision_binding_mismatch"
+PLUGIN_TOOL_APPROVAL_APPROVER_MISSING = "approval_decision_approver_missing"
+PLUGIN_TOOL_APPROVAL_CONTEXT_CHANGED = "approval_context_changed"
 PLUGIN_TOOL_APPROVAL_PAYLOAD_HASH_FAILED = "approval_payload_hash_failed"
 PLUGIN_TOOL_APPROVAL_SCHEMA_HASH_FAILED = "approval_schema_hash_failed"
+PLUGIN_TOOL_TARGET_PATH_GATE_NOT_IMPLEMENTED = "workflow_target_path_gate_not_implemented"
 PLUGIN_TOOL_MAX_RESULT_DEPTH = 6
 PLUGIN_TOOL_MAX_COLLECTION_ITEMS = 50
 PLUGIN_TOOL_MAX_SUMMARY_KEYS = 50
@@ -154,12 +162,14 @@ class TemplateCoordinator:
         event_callback: Callable[[AgentState, dict[str, Any]], None] | None = None,
         tool_resolver: Callable[[str], RuntimeTool] | None = None,
         plugin_tool_payload_builder: Callable[[WorkflowNodeSpec, AgentState], dict[str, Any]] | None = None,
+        plugin_tool_approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ):
         self.config = config
         self.workspace_root = Path(workspace_root)
         self.event_callback = event_callback
         self.tool_resolver = tool_resolver
         self.plugin_tool_payload_builder = plugin_tool_payload_builder
+        self.plugin_tool_approval_resolver = plugin_tool_approval_resolver
         self.ledger = EvidenceLedger(self.workspace_root / "evidence" / "ledger.jsonl")
         self.gate_policy = GatePolicy(
             workspace_root=self.workspace_root,
@@ -380,9 +390,8 @@ class TemplateCoordinator:
                 approval_action=getattr(tool, "approval_action", None),
             )
             request_id = f"plugin_tool_approval_{uuid.uuid4().hex}"
-            self._record_plugin_tool_approval_request(
+            approval_request = _build_plugin_tool_approval_request(
                 node,
-                state,
                 tool_name=tool_name,
                 risk_level=risk_level,
                 approval_action=approval_action,
@@ -392,16 +401,127 @@ class TemplateCoordinator:
                 schema_hash=schema_hash,
                 payload=payload_copy,
             )
-            self._record_plugin_tool_interrupted(
+            self._record_plugin_tool_approval_request(node, state, request=approval_request)
+            if self.plugin_tool_approval_resolver is None:
+                self._record_plugin_tool_interrupted(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    risk_level=risk_level,
+                    approval_request_id=request_id,
+                )
+                return False
+            try:
+                raw_decision = self.plugin_tool_approval_resolver(deepcopy(approval_request))
+            except Exception as exc:
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=PLUGIN_TOOL_APPROVAL_RESOLVER_FAILED,
+                    message=f"approval resolver failed: {_safe_error_message(exc)}",
+                    risk_level=risk_level,
+                    stage="approval",
+                )
+                return False
+            try:
+                decision = _validate_plugin_tool_approval_decision(raw_decision, approval_request)
+            except _PluginToolApprovalDecisionError as exc:
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=exc.code,
+                    message=str(exc),
+                    risk_level=risk_level,
+                    stage="approval_validation",
+                )
+                return False
+            self._record_plugin_tool_approval_decision(state, decision=decision)
+            decision_status = decision["status"]
+            if decision_status == "pending":
+                self._record_plugin_tool_interrupted(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    risk_level=risk_level,
+                    approval_request_id=request_id,
+                )
+                return False
+            if decision_status == "denied":
+                self._record_plugin_tool_denied(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    risk_level=risk_level,
+                    approval_request_id=request_id,
+                )
+                return False
+            if not self._approval_context_is_current(
+                tool=tool,
+                request=approval_request,
+                payload=payload_copy,
+                input_schema=input_schema,
+            ):
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=PLUGIN_TOOL_APPROVAL_CONTEXT_CHANGED,
+                    message="approval context changed before tool execution",
+                    risk_level=risk_level,
+                    stage="approval_validation",
+                )
+                return False
+            if getattr(tool, "target_path_argument", None) is not None:
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=PLUGIN_TOOL_TARGET_PATH_GATE_NOT_IMPLEMENTED,
+                    message="workflow target path gate is not implemented for approved plugin tools",
+                    risk_level=risk_level,
+                    stage="approval_validation",
+                )
+                return False
+            return self._execute_plugin_tool_action(
                 node,
                 state,
+                tool=tool,
                 tool_name=tool_name,
                 risk_level=risk_level,
+                payload=deepcopy(payload_copy),
                 approval_request_id=request_id,
+                approval_decision="approved",
+                decided_by=decision.get("decided_by"),
             )
-            return False
         try:
-            output = tool.action(payload_copy)
+            return self._execute_plugin_tool_action(
+                node,
+                state,
+                tool=tool,
+                tool_name=tool_name,
+                risk_level=risk_level,
+                payload=payload_copy,
+            )
+        except Exception:
+            raise
+
+    def _execute_plugin_tool_action(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        tool: RuntimeTool,
+        tool_name: str,
+        risk_level: str,
+        payload: dict[str, Any],
+        approval_request_id: str | None = None,
+        approval_decision: str | None = None,
+        decided_by: str | None = None,
+    ) -> bool:
+        try:
+            output = tool.action(payload)
         except Exception as exc:
             self._record_plugin_tool_failure(
                 node,
@@ -411,6 +531,9 @@ class TemplateCoordinator:
                 message=f"tool action failed: {_safe_error_message(exc)}",
                 risk_level=risk_level,
                 stage="action",
+                approval_request_id=approval_request_id,
+                approval_decision=approval_decision,
+                decided_by=decided_by,
             )
             return True
         try:
@@ -426,6 +549,9 @@ class TemplateCoordinator:
                 message=f"tool returned a non-JSON-serializable result: {_safe_error_message(exc)}",
                 risk_level=risk_level,
                 stage="result_serialization",
+                approval_request_id=approval_request_id,
+                approval_decision=approval_decision,
+                decided_by=decided_by,
             )
             return True
         self._record_plugin_tool_completed(
@@ -434,7 +560,42 @@ class TemplateCoordinator:
             tool_name=tool_name,
             risk_level=risk_level,
             result=result,
+            approval_request_id=approval_request_id,
+            approval_decision=approval_decision,
+            decided_by=decided_by,
         )
+        return True
+
+    def _approval_context_is_current(
+        self,
+        *,
+        tool: RuntimeTool,
+        request: dict[str, Any],
+        payload: dict[str, Any],
+        input_schema: dict[str, Any],
+    ) -> bool:
+        try:
+            if not _is_runtime_tool_like(tool):
+                return False
+            if tool.name != request["tool_name"]:
+                return False
+            risk_level = normalize_tool_risk(getattr(tool, "risk_level", None))
+            if risk_level != request["risk_level"]:
+                return False
+            approval_action = runtime_tool_gate_action(
+                risk_level=risk_level,
+                tool_name=tool.name,
+                approval_action=getattr(tool, "approval_action", None),
+            )
+            if approval_action != request["approval_action"]:
+                return False
+            current_schema = getattr(tool, "input_schema", {}) or {"type": "object"}
+            if _canonical_json_sha256(current_schema) != request["schema_hash"]:
+                return False
+            if _canonical_json_sha256(payload) != request["payload_hash"]:
+                return False
+        except (KeyError, TypeError, ValueError, ToolRiskConfigurationError):
+            return False
         return True
 
     def _record_plugin_tool_completed(
@@ -445,18 +606,26 @@ class TemplateCoordinator:
         tool_name: str,
         risk_level: str,
         result: Any,
+        approval_request_id: str | None = None,
+        approval_decision: str | None = None,
+        decided_by: str | None = None,
     ) -> None:
+        record = {
+            "kind": PLUGIN_TOOL_RECORD_KIND,
+            "node_id": node.id,
+            "result": result,
+            "risk_level": risk_level,
+            "status": "completed",
+            "tool_name": tool_name,
+        }
+        _add_approval_execution_fields(
+            record,
+            approval_request_id=approval_request_id,
+            approval_decision=approval_decision,
+            decided_by=decided_by,
+        )
         state.action_results.append(
-            _safe_json_dumps(
-                {
-                    "kind": PLUGIN_TOOL_RECORD_KIND,
-                    "node_id": node.id,
-                    "result": result,
-                    "risk_level": risk_level,
-                    "status": "completed",
-                    "tool_name": tool_name,
-                }
-            )
+            _safe_json_dumps(record)
         )
         state.verification_notes.append(f"plugin_tool node {node.id} completed tool {tool_name}")
 
@@ -501,22 +670,30 @@ class TemplateCoordinator:
         message: str,
         risk_level: str,
         stage: str,
+        approval_request_id: str | None = None,
+        approval_decision: str | None = None,
+        decided_by: str | None = None,
     ) -> None:
         summary = _safe_error_message(message)
         safe_code = _safe_error_code(code)
+        record = {
+            "error_code": safe_code,
+            "error_message": summary,
+            "kind": PLUGIN_TOOL_RECORD_KIND,
+            "node_id": node.id,
+            "risk_level": risk_level,
+            "stage": stage,
+            "status": "failed",
+            "tool_name": tool_name,
+        }
+        _add_approval_execution_fields(
+            record,
+            approval_request_id=approval_request_id,
+            approval_decision=approval_decision,
+            decided_by=decided_by,
+        )
         state.action_results.append(
-            _safe_json_dumps(
-                {
-                    "error_code": safe_code,
-                    "error_message": summary,
-                    "kind": PLUGIN_TOOL_RECORD_KIND,
-                    "node_id": node.id,
-                    "risk_level": risk_level,
-                    "stage": stage,
-                    "status": "failed",
-                    "tool_name": tool_name,
-                }
-            )
+            _safe_json_dumps(record)
         )
         state.verification_notes.append(f"plugin_tool node {node.id} failed: {safe_code}: {summary}")
 
@@ -525,31 +702,8 @@ class TemplateCoordinator:
         node: WorkflowNodeSpec,
         state: AgentState,
         *,
-        tool_name: str,
-        risk_level: str,
-        approval_action: str | None,
-        request_id: str,
-        workflow_run_id: str,
-        payload_hash: str,
-        schema_hash: str,
-        payload: dict[str, Any],
+        request: dict[str, Any],
     ) -> None:
-        request = {
-            "approval_action": approval_action,
-            "created_at": utc_now(),
-            "kind": PLUGIN_TOOL_APPROVAL_REQUEST_KIND,
-            "node_id": node.id,
-            "payload_hash": payload_hash,
-            "payload_summary": _summarize_plugin_tool_payload(payload),
-            "request_id": request_id,
-            "resume_supported": False,
-            "risk_level": risk_level,
-            "schema_hash": schema_hash,
-            "schema_validation_status": "valid",
-            "status": "pending",
-            "tool_name": tool_name,
-            "workflow_run_id": workflow_run_id,
-        }
         state.action_results.append(_safe_json_dumps(request))
         event = {
             "time": utc_now(),
@@ -557,14 +711,22 @@ class TemplateCoordinator:
             "kind": "approval_requested",
             "message": f"plugin_tool node {node.id} requires approval",
             "node_id": node.id,
-            "request_id": request_id,
-            "risk_level": risk_level,
+            "request_id": request["request_id"],
+            "risk_level": request["risk_level"],
             "stage": node.id,
             "status": "pending",
-            "tool_name": tool_name,
+            "tool_name": request["tool_name"],
         }
         state.stage_events.append(event)
         self._emit_progress(state, event)
+
+    def _record_plugin_tool_approval_decision(
+        self,
+        state: AgentState,
+        *,
+        decision: dict[str, Any],
+    ) -> None:
+        state.action_results.append(_safe_json_dumps(decision))
 
     def _record_plugin_tool_interrupted(
         self,
@@ -597,6 +759,33 @@ class TemplateCoordinator:
             f"plugin_tool node {node.id} interrupted pending approval request "
             f"{approval_request_id}; resume is not supported"
         )
+
+    def _record_plugin_tool_denied(
+        self,
+        node: WorkflowNodeSpec,
+        state: AgentState,
+        *,
+        tool_name: str,
+        risk_level: str,
+        approval_request_id: str,
+    ) -> None:
+        state.action_results.append(
+            _safe_json_dumps(
+                {
+                    "approval_request_id": approval_request_id,
+                    "error_code": _safe_error_code(PLUGIN_TOOL_APPROVAL_DENIED),
+                    "error_message": _safe_error_message("Tool execution was denied by approval decision."),
+                    "kind": PLUGIN_TOOL_RECORD_KIND,
+                    "node_id": node.id,
+                    "resume_supported": False,
+                    "risk_level": risk_level,
+                    "stage": "approval",
+                    "status": "denied",
+                    "tool_name": tool_name,
+                }
+            )
+        )
+        state.verification_notes.append(f"plugin_tool node {node.id} denied by approval decision")
 
     def _intake(self, state: AgentState) -> None:
         if state.routing_decision:
@@ -1332,6 +1521,169 @@ class _PluginToolSchemaError(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+class _PluginToolApprovalDecisionError(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+PLUGIN_TOOL_APPROVAL_DECISION_REQUIRED_FIELDS = {
+    "approval_action",
+    "kind",
+    "node_id",
+    "payload_hash",
+    "request_id",
+    "risk_level",
+    "schema_hash",
+    "status",
+    "tool_name",
+    "workflow_run_id",
+}
+PLUGIN_TOOL_APPROVAL_DECISION_OPTIONAL_FIELDS = {"decided_by", "reason"}
+PLUGIN_TOOL_APPROVAL_DECISION_ALLOWED_FIELDS = (
+    PLUGIN_TOOL_APPROVAL_DECISION_REQUIRED_FIELDS | PLUGIN_TOOL_APPROVAL_DECISION_OPTIONAL_FIELDS
+)
+PLUGIN_TOOL_APPROVAL_DECISION_STATUSES = {"approved", "denied", "pending"}
+PLUGIN_TOOL_APPROVAL_BINDING_FIELDS = (
+    "request_id",
+    "workflow_run_id",
+    "node_id",
+    "tool_name",
+    "risk_level",
+    "approval_action",
+    "payload_hash",
+    "schema_hash",
+)
+
+
+def _build_plugin_tool_approval_request(
+    node: WorkflowNodeSpec,
+    *,
+    tool_name: str,
+    risk_level: str,
+    approval_action: str | None,
+    request_id: str,
+    workflow_run_id: str,
+    payload_hash: str,
+    schema_hash: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "approval_action": approval_action,
+        "created_at": utc_now(),
+        "kind": PLUGIN_TOOL_APPROVAL_REQUEST_KIND,
+        "node_id": node.id,
+        "payload_hash": payload_hash,
+        "payload_summary": _summarize_plugin_tool_payload(payload),
+        "request_id": request_id,
+        "resume_supported": False,
+        "risk_level": risk_level,
+        "schema_hash": schema_hash,
+        "schema_validation_status": "valid",
+        "status": "pending",
+        "tool_name": tool_name,
+        "workflow_run_id": workflow_run_id,
+    }
+
+
+def _validate_plugin_tool_approval_decision(
+    value: Any,
+    request: dict[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise _PluginToolApprovalDecisionError(
+            PLUGIN_TOOL_APPROVAL_DECISION_INVALID,
+            "approval decision must be a dict",
+        )
+    unknown = set(value) - PLUGIN_TOOL_APPROVAL_DECISION_ALLOWED_FIELDS
+    if unknown:
+        raise _PluginToolApprovalDecisionError(
+            PLUGIN_TOOL_APPROVAL_DECISION_INVALID,
+            "approval decision contains unknown fields",
+        )
+    missing = PLUGIN_TOOL_APPROVAL_DECISION_REQUIRED_FIELDS - set(value)
+    if missing:
+        raise _PluginToolApprovalDecisionError(
+            PLUGIN_TOOL_APPROVAL_DECISION_INVALID,
+            "approval decision is missing required fields",
+        )
+    if value["kind"] != PLUGIN_TOOL_APPROVAL_DECISION_KIND:
+        raise _PluginToolApprovalDecisionError(
+            PLUGIN_TOOL_APPROVAL_DECISION_INVALID,
+            "approval decision kind is invalid",
+        )
+    status = value["status"]
+    if status not in PLUGIN_TOOL_APPROVAL_DECISION_STATUSES:
+        raise _PluginToolApprovalDecisionError(
+            PLUGIN_TOOL_APPROVAL_DECISION_INVALID,
+            "approval decision status is invalid",
+        )
+    for field in PLUGIN_TOOL_APPROVAL_BINDING_FIELDS:
+        if not isinstance(value[field], str) or not value[field]:
+            raise _PluginToolApprovalDecisionError(
+                PLUGIN_TOOL_APPROVAL_DECISION_INVALID,
+                "approval decision binding fields must be non-empty strings",
+            )
+        if value[field] != request[field]:
+            raise _PluginToolApprovalDecisionError(
+                PLUGIN_TOOL_APPROVAL_BINDING_MISMATCH,
+                "approval decision is not bound to the current request",
+            )
+    if status in {"approved", "denied"}:
+        decided_by = value.get("decided_by")
+        if not isinstance(decided_by, str) or not _safe_error_message(decided_by, limit=80):
+            raise _PluginToolApprovalDecisionError(
+                PLUGIN_TOOL_APPROVAL_APPROVER_MISSING,
+                "approved or denied decisions require decided_by",
+            )
+    elif "decided_by" in value and value.get("decided_by") is not None:
+        raise _PluginToolApprovalDecisionError(
+            PLUGIN_TOOL_APPROVAL_DECISION_INVALID,
+            "pending approval decisions must not include decided_by",
+        )
+    reason = value.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        raise _PluginToolApprovalDecisionError(
+            PLUGIN_TOOL_APPROVAL_DECISION_INVALID,
+            "approval decision reason must be a string",
+        )
+    decision = {
+        "approval_action": request["approval_action"],
+        "decided_at": utc_now(),
+        "kind": PLUGIN_TOOL_APPROVAL_DECISION_KIND,
+        "node_id": request["node_id"],
+        "payload_hash": request["payload_hash"],
+        "request_id": request["request_id"],
+        "resume_supported": False,
+        "risk_level": request["risk_level"],
+        "schema_hash": request["schema_hash"],
+        "status": status,
+        "tool_name": request["tool_name"],
+        "workflow_run_id": request["workflow_run_id"],
+    }
+    if status in {"approved", "denied"}:
+        decision["decided_by"] = _safe_error_message(value["decided_by"], limit=80)
+    if reason is not None:
+        decision["reason"] = _safe_error_message(reason)
+    _safe_json_dumps(decision)
+    return decision
+
+
+def _add_approval_execution_fields(
+    record: dict[str, Any],
+    *,
+    approval_request_id: str | None,
+    approval_decision: str | None,
+    decided_by: str | None,
+) -> None:
+    if approval_request_id is not None:
+        record["approval_request_id"] = approval_request_id
+    if approval_decision is not None:
+        record["approval_decision"] = approval_decision
+    if decided_by is not None:
+        record["decided_by"] = decided_by
 
 
 def _validate_plugin_tool_payload(schema: dict[str, Any], payload: dict[str, Any]) -> None:
