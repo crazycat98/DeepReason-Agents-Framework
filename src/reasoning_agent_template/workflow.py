@@ -24,10 +24,13 @@ from reasoning_agent_template.gates import (
 from reasoning_agent_template.knowledge import LocalKnowledgeBase
 from reasoning_agent_template.models import (
     AgentState,
+    AgentStateNodeResultError,
     EvidenceRequirement,
     GateDecision,
     KnowledgeChunk,
+    NodeResultError,
     WorkflowResult,
+    create_node_result,
     stable_hash,
     utc_now,
 )
@@ -48,6 +51,10 @@ from reasoning_agent_template.workflow_checkpoints import (
     WorkflowCheckpointStore,
     compute_workflow_spec_hash,
     new_checkpoint_id,
+)
+from reasoning_agent_template.workflow_mappings import (
+    WorkflowMappingResolutionError,
+    resolve_workflow_node_payload,
 )
 
 
@@ -118,6 +125,11 @@ PLUGIN_TOOL_APPROVAL_SCHEMA_HASH_FAILED = "approval_schema_hash_failed"
 PLUGIN_TOOL_CHECKPOINT_CREATE_FAILED = "workflow_checkpoint_create_failed"
 PLUGIN_TOOL_CHECKPOINT_SPEC_HASH_FAILED = "workflow_checkpoint_spec_hash_failed"
 PLUGIN_TOOL_TARGET_PATH_GATE_NOT_IMPLEMENTED = "workflow_target_path_gate_not_implemented"
+PLUGIN_TOOL_MAPPING_PAYLOAD_HASH_MISMATCH = "workflow_mapping_payload_hash_mismatch"
+PLUGIN_TOOL_NODE_RESULT_DUPLICATE = "plugin_tool_node_result_duplicate"
+PLUGIN_TOOL_OUTPUT_NOT_JSON = "plugin_tool_output_not_json"
+PLUGIN_TOOL_OUTPUT_RECORD_FAILED = "plugin_tool_output_record_failed"
+PLUGIN_TOOL_OUTPUT_SCHEMA_INVALID = "plugin_tool_output_schema_invalid"
 PLUGIN_TOOL_MAX_RESULT_DEPTH = 6
 PLUGIN_TOOL_MAX_COLLECTION_ITEMS = 50
 PLUGIN_TOOL_MAX_SUMMARY_KEYS = 50
@@ -162,6 +174,10 @@ PLUGIN_TOOL_SENSITIVE_RESULT_KEYS = {
     "file_path",
     "binary",
     "model_binary",
+    "prediction",
+    "probability",
+    "shap",
+    "shap_values",
 }
 
 class TemplateCoordinator:
@@ -197,7 +213,13 @@ class TemplateCoordinator:
             details = [*validation.errors, *validation.requires_code]
             raise ValueError("workflow spec is not runnable: " + "; ".join(details))
 
-    def run(self, user_goal: str, *, routing_decision: dict | None = None) -> WorkflowResult:
+    def run(
+        self,
+        user_goal: str,
+        routing_decision: dict | None = None,
+        *,
+        workflow_input: Any = None,
+    ) -> WorkflowResult:
         state = AgentState(user_goal=user_goal)
         workflow_run_id = f"workflow_run_{uuid.uuid4().hex}"
         completed_node_ids: list[str] = []
@@ -221,6 +243,7 @@ class TemplateCoordinator:
             should_continue = self._run_node(
                 node,
                 state,
+                workflow_input=workflow_input,
                 workflow_run_id=workflow_run_id,
                 node_index=node_index,
                 completed_node_ids=list(completed_node_ids),
@@ -257,6 +280,7 @@ class TemplateCoordinator:
         node: WorkflowNodeSpec,
         state: AgentState,
         *,
+        workflow_input: Any,
         workflow_run_id: str,
         node_index: int,
         completed_node_ids: list[str],
@@ -265,6 +289,7 @@ class TemplateCoordinator:
             return self._plugin_tool_node(
                 node,
                 state,
+                workflow_input=workflow_input,
                 workflow_run_id=workflow_run_id,
                 node_index=node_index,
                 completed_node_ids=completed_node_ids,
@@ -280,6 +305,7 @@ class TemplateCoordinator:
         node: WorkflowNodeSpec,
         state: AgentState,
         *,
+        workflow_input: Any,
         workflow_run_id: str,
         node_index: int,
         completed_node_ids: list[str],
@@ -349,30 +375,65 @@ class TemplateCoordinator:
                 stage="risk_gate",
             )
             return False
-        if self.plugin_tool_payload_builder is None:
-            self._record_plugin_tool_not_executed(
-                node,
-                state,
-                tool_name=tool_name,
-                code="missing_payload_builder",
-                message="plugin_tool payload builder is required before executing a tool",
-                risk_level=risk_level,
-                stage="payload_build",
-            )
-            return True
-        try:
-            payload = self.plugin_tool_payload_builder(node, state)
-        except Exception as exc:
+        if state.get_node_result(node.id) is not None:
             self._record_plugin_tool_failure(
                 node,
                 state,
                 tool_name=tool_name,
-                code=_error_code(exc),
-                message=f"payload builder failed: {_safe_error_message(exc)}",
+                code=PLUGIN_TOOL_NODE_RESULT_DUPLICATE,
+                message="plugin_tool node already has a recorded node result",
                 risk_level=risk_level,
-                stage="payload_build",
+                stage="node_result",
             )
-            return True
+            return False
+
+        declared_payload_hash: str | None = None
+        if node.input_bindings is None:
+            if self.plugin_tool_payload_builder is None:
+                self._record_plugin_tool_not_executed(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code="missing_payload_builder",
+                    message="plugin_tool payload builder is required before executing a tool",
+                    risk_level=risk_level,
+                    stage="payload_build",
+                )
+                return True
+            try:
+                payload = self.plugin_tool_payload_builder(node, state)
+            except Exception as exc:
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=_error_code(exc),
+                    message=f"payload builder failed: {_safe_error_message(exc)}",
+                    risk_level=risk_level,
+                    stage="payload_build",
+                )
+                return True
+        else:
+            try:
+                resolution = resolve_workflow_node_payload(
+                    self.workflow_spec,
+                    node.id,
+                    workflow_input=workflow_input,
+                    node_outputs=state.completed_node_outputs(),
+                )
+            except WorkflowMappingResolutionError as exc:
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=exc.code,
+                    message=exc.message,
+                    risk_level=risk_level,
+                    stage="plugin_tool_mapping",
+                )
+                return False
+            payload = resolution.payload
+            declared_payload_hash = resolution.payload_hash
         if not isinstance(payload, dict):
             self._record_plugin_tool_failure(
                 node,
@@ -400,6 +461,31 @@ class TemplateCoordinator:
                 stage="schema_validation",
             )
             return True
+        if declared_payload_hash is not None:
+            try:
+                current_payload_hash = _canonical_json_sha256(payload_copy)
+            except (TypeError, ValueError) as exc:
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=PLUGIN_TOOL_APPROVAL_PAYLOAD_HASH_FAILED,
+                    message=f"declared payload hash failed: {_safe_error_message(exc)}",
+                    risk_level=risk_level,
+                    stage="plugin_tool_mapping",
+                )
+                return False
+            if current_payload_hash != declared_payload_hash:
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=PLUGIN_TOOL_MAPPING_PAYLOAD_HASH_MISMATCH,
+                    message="declared payload hash changed after schema validation",
+                    risk_level=risk_level,
+                    stage="plugin_tool_mapping",
+                )
+                return False
         if runtime_tool_requires_gate(
             risk_level=risk_level,
             approval_action=getattr(tool, "approval_action", None),
@@ -595,9 +681,56 @@ class TemplateCoordinator:
                 approval_decision=approval_decision,
                 decided_by=decided_by,
             )
-            return True
+            return False
+        output_spec = node.output_spec
         try:
             _assert_strict_json_serializable(output)
+        except (TypeError, ValueError) as exc:
+            self._record_plugin_tool_failure(
+                node,
+                state,
+                tool_name=tool_name,
+                code=PLUGIN_TOOL_OUTPUT_NOT_JSON if output_spec is not None else "tool_result_not_json_serializable",
+                message=f"tool returned a non-JSON-serializable result: {_safe_error_message(exc)}",
+                risk_level=risk_level,
+                stage="output_validation" if output_spec is not None else "result_serialization",
+                approval_request_id=approval_request_id,
+                approval_decision=approval_decision,
+                decided_by=decided_by,
+                action_executed=True if output_spec is not None else None,
+                output_accepted=False if output_spec is not None else None,
+            )
+            return False if output_spec is not None else True
+        if output_spec is not None:
+            try:
+                _validate_plugin_tool_output(output_spec.schema, output)
+                result_record = create_node_result(
+                    node_id=node.id,
+                    output=output,
+                    status="completed",
+                    output_schema=output_spec.schema,
+                    sensitivity=output_spec.sensitivity,
+                    persist=output_spec.persist,
+                    max_serialized_bytes=output_spec.max_serialized_bytes,
+                )
+                state.record_node_result(result_record)
+            except (_PluginToolSchemaError, NodeResultError, AgentStateNodeResultError, TypeError, ValueError) as exc:
+                self._record_plugin_tool_failure(
+                    node,
+                    state,
+                    tool_name=tool_name,
+                    code=exc.code if isinstance(exc, _PluginToolSchemaError) else PLUGIN_TOOL_OUTPUT_RECORD_FAILED,
+                    message=_plugin_tool_output_error_message(exc),
+                    risk_level=risk_level,
+                    stage="output_validation" if isinstance(exc, _PluginToolSchemaError) else "node_result",
+                    approval_request_id=approval_request_id,
+                    approval_decision=approval_decision,
+                    decided_by=decided_by,
+                    action_executed=True,
+                    output_accepted=False,
+                )
+                return False
+        try:
             result = _sanitize_public_tool_result(output)
             _safe_json_dumps(result)
         except (TypeError, ValueError) as exc:
@@ -612,8 +745,10 @@ class TemplateCoordinator:
                 approval_request_id=approval_request_id,
                 approval_decision=approval_decision,
                 decided_by=decided_by,
+                action_executed=True if output_spec is not None else None,
+                output_accepted=False if output_spec is not None else None,
             )
-            return True
+            return False if output_spec is not None else True
         self._record_plugin_tool_completed(
             node,
             state,
@@ -983,6 +1118,8 @@ class TemplateCoordinator:
         approval_request_id: str | None = None,
         approval_decision: str | None = None,
         decided_by: str | None = None,
+        action_executed: bool | None = None,
+        output_accepted: bool | None = None,
     ) -> None:
         summary = _safe_error_message(message)
         safe_code = _safe_error_code(code)
@@ -996,6 +1133,10 @@ class TemplateCoordinator:
             "status": "failed",
             "tool_name": tool_name,
         }
+        if action_executed is not None:
+            record["action_executed"] = action_executed
+        if output_accepted is not None:
+            record["output_accepted"] = output_accepted
         _add_approval_execution_fields(
             record,
             approval_request_id=approval_request_id,
@@ -2159,6 +2300,28 @@ def _validate_plugin_tool_payload(schema: dict[str, Any], payload: dict[str, Any
         if exc.code in {"tool_schema_invalid", "tool_schema_unsupported"}:
             raise
         raise _PluginToolSchemaError("tool_payload_schema_invalid", str(exc)) from exc
+
+
+def _validate_plugin_tool_output(schema: dict[str, Any], output: Any) -> None:
+    try:
+        _validate_plugin_tool_schema(schema, "$schema")
+        _validate_json_value(schema, output, "$")
+    except _PluginToolSchemaError as exc:
+        if exc.code == "tool_schema_unsupported":
+            raise _PluginToolSchemaError(
+                "plugin_tool_output_schema_unsupported",
+                "tool output schema uses unsupported keywords",
+            ) from exc
+        raise _PluginToolSchemaError(
+            PLUGIN_TOOL_OUTPUT_SCHEMA_INVALID,
+            "tool output does not match declared output schema",
+        ) from exc
+
+
+def _plugin_tool_output_error_message(exc: Exception) -> str:
+    if isinstance(exc, _PluginToolSchemaError):
+        return str(exc)
+    return f"tool output was rejected after action execution: {_safe_error_message(exc)}"
 
 
 def _validate_plugin_tool_schema(schema: Any, path: str) -> None:
