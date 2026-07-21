@@ -6,7 +6,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
 
 
 def utc_now() -> str:
@@ -42,6 +43,19 @@ _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 class NodeResultError(ValueError):
     def __init__(self, message: str, *, code: str = NODE_RESULT_INVALID, field: str | None = None):
+        super().__init__(f"{code}: {message}")
+        self.message = message
+        self.code = code
+        self.field = field
+
+
+AGENT_STATE_NODE_RESULT_INVALID = "agent_state_node_result_invalid"
+AGENT_STATE_NODE_RESULT_DUPLICATE = "agent_state_node_result_duplicate"
+AGENT_STATE_NODE_ID_INVALID = "agent_state_node_id_invalid"
+
+
+class AgentStateNodeResultError(ValueError):
+    def __init__(self, message: str, *, code: str = AGENT_STATE_NODE_RESULT_INVALID, field: str | None = None):
         super().__init__(f"{code}: {message}")
         self.message = message
         self.code = code
@@ -352,6 +366,48 @@ class AgentState:
     answer: str = ""
     stage_trace: list[str] = field(default_factory=list)
     stage_events: list[dict[str, Any]] = field(default_factory=list)
+    _node_results: dict[str, NodeResult] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    @property
+    def node_results(self) -> Mapping[str, NodeResult]:
+        return MappingProxyType(self._node_results)
+
+    def record_node_result(self, result: NodeResult) -> None:
+        if not isinstance(result, NodeResult):
+            raise AgentStateNodeResultError(
+                "node result must be a NodeResult",
+                code=AGENT_STATE_NODE_RESULT_INVALID,
+                field="result",
+            )
+        node_id = result.node_id
+        if node_id in self._node_results:
+            raise AgentStateNodeResultError(
+                "node result already exists",
+                code=AGENT_STATE_NODE_RESULT_DUPLICATE,
+                field="node_id",
+            )
+        self._node_results[node_id] = result
+
+    def get_node_result(self, node_id: str) -> NodeResult | None:
+        try:
+            _require_node_result_id(node_id)
+        except NodeResultError as exc:
+            raise AgentStateNodeResultError(
+                "node id is invalid",
+                code=AGENT_STATE_NODE_ID_INVALID,
+                field="node_id",
+            ) from exc
+        return self._node_results.get(node_id)
+
+    def completed_node_outputs(self) -> dict[str, Any]:
+        return {
+            node_id: result.output
+            for node_id, result in self._node_results.items()
+            if result.status == "completed"
+        }
+
+    def node_result_summaries(self) -> list[dict[str, Any]]:
+        return [result.safe_to_dict() for result in self._node_results.values()]
 
 
 @dataclass(frozen=True)
