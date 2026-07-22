@@ -1,0 +1,43 @@
+{
+  "artifact_filename": "hcc_pathological_grade_rf_v1.joblib",
+  "artifact_format": "joblib",
+  "artifact_sha256": "327cdcee2de66608f1796df965fdf9662e94cbdd7f09b0b1398f0816c2a75db7",
+  "artifact_size_bytes": 6565244,
+  "class_labels": {
+    "0": "synthetic_low_or_intermediate_pathology_grade",
+    "1": "synthetic_high_pathology_grade"
+  },
+  "class_order": [
+    0,
+    1
+  ],
+  "created_at": "2026-07-08T21:37:56+08:00",
+  "decision_threshold": 0.5,
+  "feature_order": [
+    "tumor_size_cm",
+    "afp_ng_ml",
+    "alt_u_l",
+    "ast_u_l",
+    "bilirubin_umol_l",
+    "albumin_g_l",
+    "platelet_10e9_l",
+    "portal_vein_invasion",
+    "radiomics_entropy",
+    "radiomics_glcm_contrast"
+  ],
+  "joblib_version": "not_recorded_in_source",
+  "manifest_version": 1,
+  "model_family": "random_forest_classifier",
+  "model_identifier": "hcc_pathological_grade_rf",
+  "model_version": "legacy-source-e2de49c",
+  "numpy_version": "not_recorded_in_source",
+  "pipeline_steps": [
+    "scaler",
+    "rf"
+  ],
+  "positive_class": 1,
+  "python_version": "not_recorded_in_source",
+  "scikit_learn_version": "artifact=1.8.0; validated_runtime=1.7.2; scope=prediction_shap_plugin_smoke_only; no_cross_version_compatibility_claim; no_clinical_validation_claim; prefer_artifact_version_for_deployment",
+  "training_data_use": "synthetic",
+  "training_seed": 42
+}

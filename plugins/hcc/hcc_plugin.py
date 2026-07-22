@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import importlib
 import importlib.util
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
+from reasoning_agent_template.hcc_contracts import HCC_FEATURE_NAMES, HccDomainError
+from reasoning_agent_template.hcc_model_artifacts import ValidatedHccModelArtifact
 from reasoning_agent_template.hcc_ml_tools import (
     create_hcc_prediction_tool,
     create_hcc_shap_explanation_tool,
@@ -33,10 +37,12 @@ def create_plugin(context: PluginContext) -> PluginHandle:
         create_hcc_prediction_tool(
             trusted_root=trusted_model_root,
             manifest_path=manifest_path,
+            model_loader=_load_hcc_pipeline_from_legacy_bundle,
         ),
         create_hcc_shap_explanation_tool(
             trusted_root=trusted_model_root,
             manifest_path=manifest_path,
+            model_loader=_load_hcc_pipeline_from_legacy_bundle,
         ),
         workflow_module.create_hcc_structured_case_result_tool(),
     ]
@@ -53,6 +59,44 @@ def _plugin_root(context: PluginContext) -> Path:
     if isinstance(directory, Path):
         return directory.resolve()
     return Path(__file__).resolve().parent
+
+
+def _load_hcc_pipeline_from_legacy_bundle(validated_artifact: ValidatedHccModelArtifact) -> Any:
+    if not isinstance(validated_artifact, ValidatedHccModelArtifact):
+        raise HccDomainError(
+            "HCC plugin model loader requires a validated model artifact",
+            code="hcc_model_artifact_invalid",
+        )
+    try:
+        joblib_module = importlib.import_module("joblib")
+        raw = joblib_module.load(validated_artifact.artifact_path)
+    except ImportError as exc:
+        raise HccDomainError(
+            "joblib is required to load the validated HCC model artifact",
+            code="hcc_ml_dependency_unavailable",
+        ) from exc
+    except Exception as exc:
+        raise HccDomainError(
+            "validated HCC model artifact could not be deserialized",
+            code="hcc_model_deserialization_failed",
+        ) from exc
+
+    if isinstance(raw, dict):
+        selected_features = raw.get("selected_features")
+        if selected_features != HCC_FEATURE_NAMES:
+            raise HccDomainError(
+                "HCC model bundle feature order does not match the contract",
+                code="hcc_model_pipeline_mismatch",
+            )
+        model = raw.get("model")
+    else:
+        model = raw
+    if model is None:
+        raise HccDomainError(
+            "HCC model bundle does not contain a model",
+            code="hcc_model_pipeline_mismatch",
+        )
+    return model
 
 
 def _load_hcc_workflow_module() -> ModuleType:

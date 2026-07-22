@@ -1,6 +1,8 @@
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import unittest
 from pathlib import Path
@@ -267,15 +269,21 @@ class HccPluginTests(unittest.TestCase):
         self.assertEqual(LEDGER.read_bytes(), before)
 
     def test_prediction_missing_artifact_fails_at_action_without_loading_model(self):
-        tool = self._loader().resolve_tool("hcc_predict_pathological_grade")
-        artifact_root = HCC_PLUGIN_DIR / "artifacts"
-        before = artifact_root.exists()
+        before = self._plugin_files()
+        with tempfile.TemporaryDirectory() as temporary_root:
+            plugin_root = Path(temporary_root) / "plugins" / "hcc"
+            plugin_root.mkdir(parents=True)
+            for filename in ("plugin.json", "hcc_plugin.py", "hcc_workflow.py"):
+                shutil.copy2(HCC_PLUGIN_DIR / filename, plugin_root / filename)
 
-        with self.assertRaises(HccDomainError) as raised:
-            tool.action({"features": complete_features()})
+            tool = PluginLoader(plugin_root.parent, workspace_root=ROOT).resolve_tool("hcc_predict_pathological_grade")
 
-        self.assertIn(raised.exception.code, {"artifact_trusted_root_invalid", "artifact_manifest_path_invalid"})
-        self.assertEqual(artifact_root.exists(), before)
+            with self.assertRaises(HccDomainError) as raised:
+                tool.action({"features": complete_features()})
+
+            self.assertIn(raised.exception.code, {"artifact_trusted_root_invalid", "artifact_manifest_path_invalid"})
+            self.assertFalse((plugin_root / "artifacts").exists())
+        self.assertEqual(self._plugin_files(), before)
 
     def _loader(self) -> PluginLoader:
         return PluginLoader(PLUGINS_ROOT, workspace_root=ROOT)
