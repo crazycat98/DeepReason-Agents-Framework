@@ -28,7 +28,9 @@ from reasoning_agent_template.workflow_node_result_checkpoints import (
 )
 
 WORKFLOW_CHECKPOINT_LEGACY_VERSION = 1
-WORKFLOW_CHECKPOINT_VERSION = 2
+WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION = 2
+WORKFLOW_CHECKPOINT_VERSION = 3
+WORKFLOW_APPROVAL_CYCLE_VERSION = 1
 DEFAULT_MAX_CHECKPOINT_BYTES = 1_048_576
 CHECKPOINT_DIRECTORY_NAME = ".runtime/workflow_checkpoints"
 
@@ -45,6 +47,8 @@ WORKFLOW_CHECKPOINT_TRANSITION_INVALID = "workflow_checkpoint_transition_invalid
 WORKFLOW_CHECKPOINT_WRITE_FAILED = "workflow_checkpoint_write_failed"
 WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID = "workflow_checkpoint_node_result_invalid"
 WORKFLOW_CHECKPOINT_NODE_RESULT_DUPLICATE = "workflow_checkpoint_node_result_duplicate"
+WORKFLOW_APPROVAL_CYCLE_INVALID = "workflow_approval_cycle_invalid"
+WORKFLOW_APPROVAL_CYCLE_DUPLICATE = "workflow_approval_cycle_duplicate"
 
 _SAFE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SAFE_TEXT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -65,6 +69,7 @@ _WORKFLOW_STATUSES = {
 _PENDING_APPROVAL_STATUSES = {"pending"}
 _APPROVAL_DECISION_STATUSES = {"approved", "denied", "pending"}
 _EXECUTION_CLAIM_STATUSES = {"claimed", "completed", "abandoned"}
+_APPROVAL_CYCLE_STATUSES = {"completed", "failed", "output_rejected", "outcome_uncertain"}
 _ALLOWED_RISK_LEVELS = {"none", "low", "medium", "high", "critical"}
 _ALLOWED_PAYLOAD_SUMMARY_KEYS = {
     "type",
@@ -123,6 +128,7 @@ _WORKFLOW_CHECKPOINT_V1_FIELDS = {
     "last_error_message",
 }
 _WORKFLOW_CHECKPOINT_V2_FIELDS = _WORKFLOW_CHECKPOINT_V1_FIELDS | {"node_result_records"}
+_WORKFLOW_CHECKPOINT_V3_FIELDS = _WORKFLOW_CHECKPOINT_V2_FIELDS | {"approval_cycle_history"}
 
 
 class WorkflowCheckpointError(ValueError):
@@ -454,6 +460,191 @@ class ExecutionClaim:
 
 
 @dataclass(frozen=True)
+class WorkflowApprovalCycleRecord:
+    cycle_version: int
+    cycle_index: int
+    pending_approval: PendingApprovalRecord
+    approval_decision: ApprovalDecisionRecord
+    execution_claim: ExecutionClaim
+    cycle_status: str
+    started_revision: int
+    ended_revision: int
+    completed_at: str
+    next_node_index_after: int
+    error_code: str | None = None
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        _require_exact_int(self.cycle_version, WORKFLOW_APPROVAL_CYCLE_VERSION, "cycle_version")
+        _require_non_negative_int(self.cycle_index, "cycle_index")
+        if type(self.pending_approval) is not PendingApprovalRecord:
+            raise WorkflowCheckpointError(
+                "approval cycle pending_approval must be a PendingApprovalRecord",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        if type(self.approval_decision) is not ApprovalDecisionRecord:
+            raise WorkflowCheckpointError(
+                "approval cycle approval_decision must be an ApprovalDecisionRecord",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        if type(self.execution_claim) is not ExecutionClaim:
+            raise WorkflowCheckpointError(
+                "approval cycle execution_claim must be an ExecutionClaim",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        _require_literal(self.cycle_status, _APPROVAL_CYCLE_STATUSES, "cycle_status")
+        _require_non_negative_int(self.started_revision, "started_revision")
+        _require_non_negative_int(self.ended_revision, "ended_revision")
+        if self.started_revision >= self.ended_revision:
+            raise WorkflowCheckpointError(
+                "approval cycle started_revision must be earlier than ended_revision",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        _require_iso_datetime(self.completed_at, "completed_at")
+        if not self.completed_at.endswith("Z"):
+            raise WorkflowCheckpointError(
+                "approval cycle completed_at must use UTC Z",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        _require_non_negative_int(self.next_node_index_after, "next_node_index_after")
+        if self.error_code is not None:
+            _require_safe_summary_text(self.error_code, "error_code")
+        if self.pending_approval.status != "pending":
+            raise WorkflowCheckpointError(
+                "approval cycle pending record must be pending",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        if self.approval_decision.status != "approved":
+            raise WorkflowCheckpointError(
+                "approval cycle decision must be approved",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        try:
+            _validate_decision_matches_pending(self.approval_decision, self.pending_approval)
+        except WorkflowCheckpointError as exc:
+            raise WorkflowCheckpointError(
+                "approval cycle decision binding mismatch",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            ) from exc
+        if self.execution_claim.checkpoint_id != self.approval_decision.checkpoint_id:
+            raise WorkflowCheckpointError(
+                "approval cycle claim checkpoint_id mismatch",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        if self.execution_claim.node_id != self.approval_decision.node_id:
+            raise WorkflowCheckpointError(
+                "approval cycle claim node_id mismatch",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        if self.execution_claim.claim_revision != self.approval_decision.checkpoint_revision:
+            raise WorkflowCheckpointError(
+                "approval cycle claim revision mismatch",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cycle_version": self.cycle_version,
+            "cycle_index": self.cycle_index,
+            "pending_approval": self.pending_approval.to_dict(),
+            "approval_decision": self.approval_decision.to_dict(),
+            "execution_claim": self.execution_claim.to_dict(),
+            "cycle_status": self.cycle_status,
+            "started_revision": self.started_revision,
+            "ended_revision": self.ended_revision,
+            "completed_at": self.completed_at,
+            "next_node_index_after": self.next_node_index_after,
+            "error_code": self.error_code,
+        }
+
+    def safe_to_dict(self) -> dict[str, Any]:
+        return {
+            "cycle_version": self.cycle_version,
+            "cycle_index": self.cycle_index,
+            "cycle_status": self.cycle_status,
+            "node_id": self.pending_approval.node_id,
+            "tool_name": self.pending_approval.tool_name,
+            "request_id": self.pending_approval.request_id,
+            "claim_id": self.execution_claim.execution_id,
+            "risk_level": self.pending_approval.risk_level,
+            "approval_action": self.pending_approval.approval_action,
+            "payload_hash": self.pending_approval.payload_hash,
+            "schema_hash": self.pending_approval.schema_hash,
+            "started_revision": self.started_revision,
+            "ended_revision": self.ended_revision,
+            "completed_at": self.completed_at,
+            "next_node_index_after": self.next_node_index_after,
+            "error_code": self.error_code,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WorkflowApprovalCycleRecord":
+        _require_mapping(data, "workflow approval cycle record")
+        _reject_unknown_fields(
+            data,
+            {
+                "cycle_version",
+                "cycle_index",
+                "pending_approval",
+                "approval_decision",
+                "execution_claim",
+                "cycle_status",
+                "started_revision",
+                "ended_revision",
+                "completed_at",
+                "next_node_index_after",
+                "error_code",
+            },
+            code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+            field="approval_cycle_history",
+        )
+        _reject_missing_fields(
+            data,
+            {
+                "cycle_version",
+                "cycle_index",
+                "pending_approval",
+                "approval_decision",
+                "execution_claim",
+                "cycle_status",
+                "started_revision",
+                "ended_revision",
+                "completed_at",
+                "next_node_index_after",
+                "error_code",
+            },
+            code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+            field="approval_cycle_history",
+        )
+        return cls(
+            cycle_version=_require_exact_int(data["cycle_version"], WORKFLOW_APPROVAL_CYCLE_VERSION, "cycle_version"),
+            cycle_index=_require_non_negative_int_field(data, "cycle_index"),
+            pending_approval=PendingApprovalRecord.from_dict(_require_mapping(data["pending_approval"], "pending_approval")),
+            approval_decision=ApprovalDecisionRecord.from_dict(_require_mapping(data["approval_decision"], "approval_decision")),
+            execution_claim=ExecutionClaim.from_dict(_require_mapping(data["execution_claim"], "execution_claim")),
+            cycle_status=_require_literal_field(data, "cycle_status", _APPROVAL_CYCLE_STATUSES),
+            started_revision=_require_non_negative_int_field(data, "started_revision"),
+            ended_revision=_require_non_negative_int_field(data, "ended_revision"),
+            completed_at=_require_iso_datetime_field(data, "completed_at"),
+            next_node_index_after=_require_non_negative_int_field(data, "next_node_index_after"),
+            error_code=_optional_string_field(data, "error_code"),
+        )
+
+
+@dataclass(frozen=True)
 class WorkflowCheckpoint:
     checkpoint_version: int
     checkpoint_id: str
@@ -477,6 +668,7 @@ class WorkflowCheckpoint:
     last_error_code: str | None = None
     last_error_message: str | None = None
     node_result_records: tuple[CheckpointNodeResultRecord, ...] = ()
+    approval_cycle_history: tuple[WorkflowApprovalCycleRecord, ...] = ()
 
     def __post_init__(self) -> None:
         self.validate()
@@ -542,6 +734,7 @@ class WorkflowCheckpoint:
         if self.last_error_message is not None:
             _require_safe_summary_text(self.last_error_message, "last_error_message")
         _validate_node_result_records(self.node_result_records, checkpoint_version=self.checkpoint_version)
+        _validate_approval_cycle_history(self)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -567,8 +760,10 @@ class WorkflowCheckpoint:
             "last_error_code": self.last_error_code,
             "last_error_message": self.last_error_message,
         }
-        if self.checkpoint_version == WORKFLOW_CHECKPOINT_VERSION:
+        if self.checkpoint_version in {WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION, WORKFLOW_CHECKPOINT_VERSION}:
             payload["node_result_records"] = [record.to_dict() for record in self.node_result_records]
+        if self.checkpoint_version == WORKFLOW_CHECKPOINT_VERSION:
+            payload["approval_cycle_history"] = [record.to_dict() for record in self.approval_cycle_history]
         _validate_json_safe_value(payload, field_name="checkpoint")
         return payload
 
@@ -589,7 +784,12 @@ class WorkflowCheckpoint:
             field="workflow_checkpoint",
         )
         checkpoint_version = _require_supported_checkpoint_version(data["checkpoint_version"])
-        allowed_fields = _WORKFLOW_CHECKPOINT_V1_FIELDS if checkpoint_version == WORKFLOW_CHECKPOINT_LEGACY_VERSION else _WORKFLOW_CHECKPOINT_V2_FIELDS
+        if checkpoint_version == WORKFLOW_CHECKPOINT_LEGACY_VERSION:
+            allowed_fields = _WORKFLOW_CHECKPOINT_V1_FIELDS
+        elif checkpoint_version == WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION:
+            allowed_fields = _WORKFLOW_CHECKPOINT_V2_FIELDS
+        else:
+            allowed_fields = _WORKFLOW_CHECKPOINT_V3_FIELDS
         _reject_unknown_fields(data, allowed_fields, code=WORKFLOW_CHECKPOINT_INVALID, field="workflow_checkpoint")
         _reject_missing_fields(data, allowed_fields, code=WORKFLOW_CHECKPOINT_INVALID, field="workflow_checkpoint")
         return cls(
@@ -618,6 +818,11 @@ class WorkflowCheckpoint:
                 ()
                 if checkpoint_version == WORKFLOW_CHECKPOINT_LEGACY_VERSION
                 else _require_node_result_records_field(data, "node_result_records")
+            ),
+            approval_cycle_history=(
+                _require_approval_cycle_history_field(data, "approval_cycle_history")
+                if checkpoint_version == WORKFLOW_CHECKPOINT_VERSION
+                else ()
             ),
         )
 
@@ -785,7 +990,7 @@ class WorkflowCheckpointStore:
                 code=WORKFLOW_CHECKPOINT_INVALID,
                 field="created_at",
             )
-        if current.checkpoint_version != candidate.checkpoint_version:
+        if current.checkpoint_version != candidate.checkpoint_version and not _is_allowed_checkpoint_version_upgrade(current, candidate):
             raise WorkflowCheckpointError(
                 "checkpoint version must not change across saves",
                 code=WORKFLOW_CHECKPOINT_INVALID,
@@ -1046,6 +1251,12 @@ def _validate_checkpoint_state(checkpoint: WorkflowCheckpoint) -> None:
                 code=WORKFLOW_CHECKPOINT_INVALID,
                 field="execution_claim",
             )
+        if checkpoint.checkpoint_version == WORKFLOW_CHECKPOINT_VERSION and checkpoint.approval_decision is not None:
+            raise WorkflowCheckpointError(
+                "v3 pending approval checkpoints must not include approval decisions",
+                code=WORKFLOW_CHECKPOINT_INVALID,
+                field="approval_decision",
+            )
         if checkpoint.approval_decision is not None and checkpoint.approval_decision.status != "pending":
             raise WorkflowCheckpointError(
                 "pending approval checkpoints require a pending approval decision",
@@ -1159,6 +1370,14 @@ def _validate_checkpoint_state(checkpoint: WorkflowCheckpoint) -> None:
                 field="pending_approval",
             )
     elif status == "completed":
+        if checkpoint.checkpoint_version == WORKFLOW_CHECKPOINT_VERSION:
+            if checkpoint.pending_approval is not None or checkpoint.approval_decision is not None or checkpoint.execution_claim is not None:
+                raise WorkflowCheckpointError(
+                    "v3 completed checkpoints must archive active approval fields",
+                    code=WORKFLOW_CHECKPOINT_INVALID,
+                    field="approval_cycle_history",
+                )
+            return
         if checkpoint.pending_approval is not None:
             raise WorkflowCheckpointError(
                 "completed checkpoints must not include pending approval records",
@@ -1184,6 +1403,13 @@ def _validate_checkpoint_state(checkpoint: WorkflowCheckpoint) -> None:
                 code=WORKFLOW_CHECKPOINT_INVALID,
                 field="last_error_code",
             )
+        if checkpoint.checkpoint_version == WORKFLOW_CHECKPOINT_VERSION:
+            if checkpoint.pending_approval is not None or checkpoint.approval_decision is not None or checkpoint.execution_claim is not None:
+                raise WorkflowCheckpointError(
+                    "v3 failed checkpoints must archive active approval fields",
+                    code=WORKFLOW_CHECKPOINT_INVALID,
+                    field="approval_cycle_history",
+                )
     elif status == "cancelled":
         if checkpoint.execution_claim is not None:
             raise WorkflowCheckpointError(
@@ -1397,14 +1623,27 @@ def _require_supported_checkpoint_version(value: Any) -> int:
             code=WORKFLOW_CHECKPOINT_VERSION_UNSUPPORTED,
             field="checkpoint_version",
         )
-    if value not in {WORKFLOW_CHECKPOINT_LEGACY_VERSION, WORKFLOW_CHECKPOINT_VERSION}:
+    supported = {WORKFLOW_CHECKPOINT_LEGACY_VERSION, WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION, WORKFLOW_CHECKPOINT_VERSION}
+    if value not in supported:
         raise WorkflowCheckpointError(
             "unsupported workflow checkpoint version",
             code=WORKFLOW_CHECKPOINT_VERSION_UNSUPPORTED,
             field="checkpoint_version",
-            details={"supported": [WORKFLOW_CHECKPOINT_LEGACY_VERSION, WORKFLOW_CHECKPOINT_VERSION], "value": value},
+            details={"supported": sorted(supported), "value": value},
         )
     return value
+
+
+def _is_allowed_checkpoint_version_upgrade(current: WorkflowCheckpoint, candidate: WorkflowCheckpoint) -> bool:
+    if candidate.checkpoint_version != WORKFLOW_CHECKPOINT_VERSION:
+        return False
+    if current.checkpoint_version not in {WORKFLOW_CHECKPOINT_LEGACY_VERSION, WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION}:
+        return False
+    if current.status != "executing_tool":
+        return False
+    if candidate.status not in {"pending_approval", "completed", "failed"}:
+        return False
+    return True
 
 
 def _required_int_field(data: dict[str, Any], field_name: str) -> int:
@@ -1504,6 +1743,105 @@ def _validate_node_result_records(records: tuple[CheckpointNodeResultRecord, ...
                 field="node_result_records",
             )
         seen.add(record.node_id)
+
+
+def _require_approval_cycle_history_field(data: dict[str, Any], field_name: str) -> tuple[WorkflowApprovalCycleRecord, ...]:
+    value = data[field_name]
+    if not isinstance(value, list):
+        raise WorkflowCheckpointError(
+            "approval_cycle_history must be a list",
+            code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+            field=field_name,
+        )
+    records: list[WorkflowApprovalCycleRecord] = []
+    for index, item in enumerate(value):
+        try:
+            records.append(WorkflowApprovalCycleRecord.from_dict(item))
+        except WorkflowCheckpointError as exc:
+            raise WorkflowCheckpointError(
+                "approval_cycle_history contains an invalid record",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field=f"{field_name}[{index}]",
+                details={"cause": exc.code},
+            ) from exc
+    return tuple(records)
+
+
+def _validate_approval_cycle_history(checkpoint: WorkflowCheckpoint) -> None:
+    records = checkpoint.approval_cycle_history
+    if not isinstance(records, tuple):
+        raise WorkflowCheckpointError(
+            "approval_cycle_history must be a tuple",
+            code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+            field="approval_cycle_history",
+        )
+    if checkpoint.checkpoint_version != WORKFLOW_CHECKPOINT_VERSION and records:
+        raise WorkflowCheckpointError(
+            "legacy checkpoints must not contain approval cycle history",
+            code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+            field="approval_cycle_history",
+        )
+    seen_request_ids: set[str] = set()
+    seen_claim_ids: set[str] = set()
+    for expected_index, record in enumerate(records):
+        if type(record) is not WorkflowApprovalCycleRecord:
+            raise WorkflowCheckpointError(
+                "approval_cycle_history must contain workflow approval cycle records",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field=f"approval_cycle_history[{expected_index}]",
+            )
+        if record.cycle_index != expected_index:
+            raise WorkflowCheckpointError(
+                "approval_cycle_history cycle indexes must be contiguous",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        if record.pending_approval.workflow_run_id != checkpoint.workflow_run_id:
+            raise WorkflowCheckpointError(
+                "approval cycle workflow_run_id mismatch",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        if record.approval_decision.checkpoint_id != checkpoint.checkpoint_id:
+            raise WorkflowCheckpointError(
+                "approval cycle checkpoint_id mismatch",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        if record.execution_claim.checkpoint_id != checkpoint.checkpoint_id:
+            raise WorkflowCheckpointError(
+                "approval cycle claim checkpoint_id mismatch",
+                code=WORKFLOW_APPROVAL_CYCLE_INVALID,
+                field="approval_cycle_history",
+            )
+        request_id = record.pending_approval.request_id
+        if request_id in seen_request_ids:
+            raise WorkflowCheckpointError(
+                "approval_cycle_history contains duplicate request ids",
+                code=WORKFLOW_APPROVAL_CYCLE_DUPLICATE,
+                field="approval_cycle_history",
+            )
+        seen_request_ids.add(request_id)
+        claim_id = record.execution_claim.execution_id
+        if claim_id in seen_claim_ids:
+            raise WorkflowCheckpointError(
+                "approval_cycle_history contains duplicate claim ids",
+                code=WORKFLOW_APPROVAL_CYCLE_DUPLICATE,
+                field="approval_cycle_history",
+            )
+        seen_claim_ids.add(claim_id)
+    if checkpoint.pending_approval is not None and checkpoint.pending_approval.request_id in seen_request_ids:
+        raise WorkflowCheckpointError(
+            "active pending approval request_id duplicates history",
+            code=WORKFLOW_APPROVAL_CYCLE_DUPLICATE,
+            field="pending_approval",
+        )
+    if checkpoint.execution_claim is not None and checkpoint.execution_claim.execution_id in seen_claim_ids:
+        raise WorkflowCheckpointError(
+            "active execution claim duplicates history",
+            code=WORKFLOW_APPROVAL_CYCLE_DUPLICATE,
+            field="execution_claim",
+        )
 
 
 def _require_file_identifier_field(data: dict[str, Any], field_name: str) -> str:
@@ -1800,7 +2138,9 @@ __all__ = [
     "CHECKPOINT_DIRECTORY_NAME",
     "DEFAULT_MAX_CHECKPOINT_BYTES",
     "WORKFLOW_CHECKPOINT_LEGACY_VERSION",
+    "WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION",
     "WORKFLOW_CHECKPOINT_VERSION",
+    "WORKFLOW_APPROVAL_CYCLE_VERSION",
     "WORKFLOW_CHECKPOINT_INVALID",
     "WORKFLOW_CHECKPOINT_NOT_FOUND",
     "WORKFLOW_CHECKPOINT_VERSION_UNSUPPORTED",
@@ -1814,10 +2154,13 @@ __all__ = [
     "WORKFLOW_CHECKPOINT_WRITE_FAILED",
     "WORKFLOW_CHECKPOINT_NODE_RESULT_DUPLICATE",
     "WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID",
+    "WORKFLOW_APPROVAL_CYCLE_DUPLICATE",
+    "WORKFLOW_APPROVAL_CYCLE_INVALID",
     "WorkflowCheckpointError",
     "PendingApprovalRecord",
     "ApprovalDecisionRecord",
     "ExecutionClaim",
+    "WorkflowApprovalCycleRecord",
     "WorkflowCheckpoint",
     "WorkflowCheckpointStore",
     "canonical_json_bytes",

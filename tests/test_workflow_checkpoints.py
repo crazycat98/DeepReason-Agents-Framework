@@ -9,12 +9,16 @@ from unittest.mock import patch
 from reasoning_agent_template.workflow_checkpoints import (
     CHECKPOINT_DIRECTORY_NAME,
     DEFAULT_MAX_CHECKPOINT_BYTES,
+    WORKFLOW_APPROVAL_CYCLE_DUPLICATE,
+    WORKFLOW_APPROVAL_CYCLE_INVALID,
     WORKFLOW_CHECKPOINT_NODE_RESULT_DUPLICATE,
     WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
+    WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION,
     WORKFLOW_CHECKPOINT_VERSION,
     ApprovalDecisionRecord,
     ExecutionClaim,
     PendingApprovalRecord,
+    WorkflowApprovalCycleRecord,
     WorkflowCheckpoint,
     WorkflowCheckpointError,
     WorkflowCheckpointStore,
@@ -40,12 +44,72 @@ T3 = "2026-01-01T00:00:03Z"
 
 
 class WorkflowCheckpointTests(unittest.TestCase):
-    def test_new_checkpoint_default_version_is_v2(self):
+    def test_new_checkpoint_default_version_is_v3(self):
         checkpoint = _checkpoint()
 
-        self.assertEqual(WORKFLOW_CHECKPOINT_VERSION, 2)
-        self.assertEqual(checkpoint.checkpoint_version, 2)
+        self.assertEqual(WORKFLOW_CHECKPOINT_VERSION, 3)
+        self.assertEqual(checkpoint.checkpoint_version, 3)
         self.assertIn("node_result_records", checkpoint.to_dict())
+        self.assertIn("approval_cycle_history", checkpoint.to_dict())
+
+    def test_v3_empty_history_round_trip(self):
+        checkpoint = _checkpoint(approval_cycle_history=())
+        restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
+
+        self.assertEqual(restored.approval_cycle_history, ())
+        self.assertEqual(restored.to_dict()["approval_cycle_history"], [])
+
+    def test_v3_multiple_cycle_round_trip(self):
+        cycles = (_cycle_record(0), _cycle_record(1, request_id="request_2", execution_id="exec_2"))
+        checkpoint = _checkpoint(approval_cycle_history=cycles)
+        restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
+
+        self.assertEqual(restored.approval_cycle_history, cycles)
+
+    def test_v3_duplicate_cycle_index_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _checkpoint(approval_cycle_history=(_cycle_record(0), _cycle_record(0, request_id="request_2", execution_id="exec_2")))
+
+        self.assertEqual(ctx.exception.code, WORKFLOW_APPROVAL_CYCLE_INVALID)
+
+    def test_v3_duplicate_request_id_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _checkpoint(approval_cycle_history=(_cycle_record(0), _cycle_record(1, execution_id="exec_2")))
+
+        self.assertEqual(ctx.exception.code, WORKFLOW_APPROVAL_CYCLE_DUPLICATE)
+
+    def test_v3_duplicate_claim_id_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _checkpoint(approval_cycle_history=(_cycle_record(0), _cycle_record(1, request_id="request_2")))
+
+        self.assertEqual(ctx.exception.code, WORKFLOW_APPROVAL_CYCLE_DUPLICATE)
+
+    def test_current_request_cannot_duplicate_history(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _checkpoint(
+                status="pending_approval",
+                pending_node_id="node-1",
+                pending_approval=_pending_record(request_id="request_1"),
+                approval_cycle_history=(_cycle_record(0),),
+            )
+
+        self.assertEqual(ctx.exception.code, WORKFLOW_APPROVAL_CYCLE_DUPLICATE)
+
+    def test_v3_missing_history_rejected(self):
+        data = _checkpoint().to_dict()
+        del data["approval_cycle_history"]
+
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            WorkflowCheckpoint.from_dict(data)
+
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_invalid")
+
+    def test_v1_v2_history_field_rejected(self):
+        for version in (1, WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION):
+            data = _checkpoint(checkpoint_version=version).to_dict()
+            data["approval_cycle_history"] = []
+            with self.assertRaises(WorkflowCheckpointError):
+                WorkflowCheckpoint.from_dict(data)
 
     def test_checkpoint_round_trip(self):
         checkpoint = _checkpoint()
@@ -54,7 +118,7 @@ class WorkflowCheckpointTests(unittest.TestCase):
         self.assertEqual(restored.to_dict(), checkpoint.to_dict())
 
     def test_v2_empty_node_result_records_round_trip(self):
-        checkpoint = _checkpoint(node_result_records=())
+        checkpoint = _checkpoint(checkpoint_version=WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION, node_result_records=())
         restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
 
         self.assertEqual(restored.node_result_records, ())
@@ -62,13 +126,13 @@ class WorkflowCheckpointTests(unittest.TestCase):
 
     def test_v2_multiple_node_result_records_round_trip(self):
         records = (_node_record("first", output={"value": 1}), _node_record("second", output=None))
-        checkpoint = _checkpoint(node_result_records=records)
+        checkpoint = _checkpoint(checkpoint_version=WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION, node_result_records=records)
         restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
 
         self.assertEqual(restored.node_result_records, records)
 
     def test_v2_node_result_record_order_is_preserved(self):
-        checkpoint = _checkpoint(node_result_records=(_node_record("first"), _node_record("second")))
+        checkpoint = _checkpoint(checkpoint_version=WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION, node_result_records=(_node_record("first"), _node_record("second")))
         restored = WorkflowCheckpoint.from_dict(checkpoint.to_dict())
 
         self.assertEqual([record.node_id for record in restored.node_result_records], ["first", "second"])
@@ -139,6 +203,34 @@ class WorkflowCheckpointTests(unittest.TestCase):
         restored = ExecutionClaim.from_dict(json.loads(json.dumps(record.to_dict(), sort_keys=True)))
         self.assertEqual(restored, record)
 
+    def test_approval_cycle_record_round_trip_and_safe_summary(self):
+        record = _cycle_record(0)
+        restored = WorkflowApprovalCycleRecord.from_dict(json.loads(json.dumps(record.to_dict(), sort_keys=True)))
+
+        self.assertEqual(restored, record)
+        summary = restored.safe_to_dict()
+        self.assertEqual(summary["cycle_index"], 0)
+        self.assertEqual(summary["request_id"], "request_1")
+        self.assertNotIn("payload_summary", summary)
+
+    def test_approval_cycle_binding_mismatch_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _cycle_record(0, decision_overrides={"payload_hash": ONE_HASH})
+
+        self.assertEqual(ctx.exception.code, WORKFLOW_APPROVAL_CYCLE_INVALID)
+
+    def test_approval_cycle_decision_must_be_approved(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _cycle_record(0, approval_decision=_decision_record("denied"))
+
+        self.assertEqual(ctx.exception.code, WORKFLOW_APPROVAL_CYCLE_INVALID)
+
+    def test_approval_cycle_invalid_revision_range_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _cycle_record(0, started_revision=2, ended_revision=2)
+
+        self.assertEqual(ctx.exception.code, WORKFLOW_APPROVAL_CYCLE_INVALID)
+
     def test_unknown_checkpoint_field_rejected(self):
         data = _checkpoint().to_dict()
         data["extra"] = True
@@ -159,7 +251,7 @@ class WorkflowCheckpointTests(unittest.TestCase):
 
     def test_unsupported_version_rejected(self):
         data = _checkpoint().to_dict()
-        data["checkpoint_version"] = 3
+        data["checkpoint_version"] = 4
         with self.assertRaises(WorkflowCheckpointError) as ctx:
             WorkflowCheckpoint.from_dict(data)
         self.assertEqual(ctx.exception.code, "workflow_checkpoint_version_unsupported")
@@ -260,8 +352,9 @@ class WorkflowCheckpointTests(unittest.TestCase):
         with self.assertRaises(WorkflowCheckpointError):
             _checkpoint(status="pending_approval", pending_node_id="node-1")
 
-    def test_pending_status_allows_pending_decision_record(self):
+    def test_v2_pending_status_allows_pending_decision_record(self):
         checkpoint = _checkpoint(
+            checkpoint_version=WORKFLOW_CHECKPOINT_NODE_RESULTS_VERSION,
             status="pending_approval",
             pending_node_id="node-1",
             pending_approval=_pending_record(node_id="node-1"),
@@ -271,6 +364,15 @@ class WorkflowCheckpointTests(unittest.TestCase):
         restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
 
         self.assertEqual(restored.approval_decision.status, "pending")
+
+    def test_v3_pending_status_rejects_pending_decision_record(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(
+                status="pending_approval",
+                pending_node_id="node-1",
+                pending_approval=_pending_record(node_id="node-1"),
+                approval_decision=_decision_record("pending", node_id="node-1"),
+            )
 
     def test_executing_status_requires_claim(self):
         with self.assertRaises(WorkflowCheckpointError):
@@ -348,6 +450,35 @@ class WorkflowCheckpointTests(unittest.TestCase):
                 approval_decision=_decision_record("approved"),
                 execution_claim=_claim_record("claimed"),
             )
+
+    def test_v3_completed_allows_archived_history_and_clear_active_fields(self):
+        checkpoint = _checkpoint(status="completed", next_node_index=1, completed_node_ids=["node-1"], approval_cycle_history=(_cycle_record(0),))
+
+        self.assertIsNone(checkpoint.pending_approval)
+        self.assertIsNone(checkpoint.approval_decision)
+        self.assertIsNone(checkpoint.execution_claim)
+
+    def test_v3_failed_rejects_active_approval_fields(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(
+                status="failed",
+                last_error_code="safe_error",
+                pending_node_id="node-1",
+                pending_approval=_pending_record(),
+                approval_decision=_decision_record("approved"),
+                execution_claim=_claim_record("claimed"),
+            )
+
+    def test_denied_preserves_current_denied_fields(self):
+        checkpoint = _checkpoint(
+            status="denied",
+            pending_node_id="node-1",
+            pending_approval=_pending_record(),
+            approval_decision=_decision_record("denied"),
+        )
+
+        self.assertEqual(checkpoint.approval_decision.status, "denied")
+        self.assertIsNone(checkpoint.execution_claim)
 
     def test_failed_status_requires_error_code(self):
         with self.assertRaises(WorkflowCheckpointError):
@@ -868,6 +999,35 @@ def _claim_record(status: str, **overrides):
     }
     data.update(overrides)
     return ExecutionClaim(**data)
+
+
+def _cycle_record(
+    cycle_index: int,
+    *,
+    request_id: str = "request_1",
+    execution_id: str = "exec_1",
+    approval_decision=None,
+    decision_overrides=None,
+    started_revision: int = 1,
+    ended_revision: int = 2,
+    cycle_status: str = "completed",
+):
+    pending = _pending_record(request_id=request_id)
+    decision = approval_decision or _decision_record("approved", request_id=request_id, **(decision_overrides or {}))
+    claim = _claim_record("completed", execution_id=execution_id, claim_revision=decision.checkpoint_revision)
+    return WorkflowApprovalCycleRecord(
+        cycle_version=1,
+        cycle_index=cycle_index,
+        pending_approval=pending,
+        approval_decision=decision,
+        execution_claim=claim,
+        cycle_status=cycle_status,
+        started_revision=started_revision,
+        ended_revision=ended_revision,
+        completed_at=T2,
+        next_node_index_after=cycle_index + 1,
+        error_code=None,
+    )
 
 
 if __name__ == "__main__":

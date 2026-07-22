@@ -22,9 +22,12 @@ from reasoning_agent_template.workflow_checkpoints import (
     ExecutionClaim,
     WORKFLOW_CHECKPOINT_REVISION_CONFLICT,
     ApprovalDecisionRecord,
+    PendingApprovalRecord,
+    WorkflowApprovalCycleRecord,
     WorkflowCheckpoint,
     WorkflowCheckpointError,
     WorkflowCheckpointStore,
+    WORKFLOW_CHECKPOINT_VERSION,
     canonical_json_sha256,
 )
 from reasoning_agent_template.workflow_node_result_checkpoints import (
@@ -55,6 +58,15 @@ WORKFLOW_RESUME_TOOL_EXECUTION_FAILED = "workflow_resume_tool_execution_failed"
 WORKFLOW_RESUME_OUTPUT_REJECTED = "workflow_resume_output_rejected"
 WORKFLOW_RESUME_CHECKPOINT_FINALIZE_FAILED = "workflow_resume_checkpoint_finalize_failed"
 WORKFLOW_RESUME_FOLLOWUP_PENDING_UNSUPPORTED = "workflow_resume_followup_pending_unsupported"
+WORKFLOW_RESUME_HANDOFF_INVALID = "workflow_resume_handoff_invalid"
+WORKFLOW_RESUME_HANDOFF_REVISION_CONFLICT = "workflow_resume_handoff_revision_conflict"
+WORKFLOW_RESUME_HANDOFF_PENDING_INVALID = "workflow_resume_handoff_pending_invalid"
+WORKFLOW_RESUME_HANDOFF_HISTORY_INVALID = "workflow_resume_handoff_history_invalid"
+WORKFLOW_RESUME_HANDOFF_CYCLE_DUPLICATE = "workflow_resume_handoff_cycle_duplicate"
+WORKFLOW_RESUME_HANDOFF_SNAPSHOT_FAILED = "workflow_resume_handoff_snapshot_failed"
+WORKFLOW_RESUME_HANDOFF_FINALIZE_FAILED = "workflow_resume_handoff_finalize_failed"
+WORKFLOW_RESUME_HANDOFF_REFERENCE_FAILED = "workflow_resume_handoff_reference_failed"
+WORKFLOW_RESUME_CYCLE_VERSION_UNSUPPORTED = "workflow_resume_cycle_version_unsupported"
 
 _CLAIM_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,27}$")
 _APPROVAL_DECISION_KIND = "plugin_tool_approval_decision"
@@ -92,6 +104,10 @@ class WorkflowResumeExecutionResult:
     error_code: str | None = None
     dry_run_only: bool = False
     resume_supported: bool = True
+    approval_cycle_count: int = 0
+    handoff_created: bool = False
+    current_pending_request_id: str | None = None
+    current_cycle_index: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "completed_node_ids", tuple(self.completed_node_ids))
@@ -120,7 +136,22 @@ class WorkflowResumeExecutionResult:
             "resume_supported": self.resume_supported,
             "outcome_uncertain": self.outcome_uncertain,
             "error_code": self.error_code,
+            "approval_cycle_count": self.approval_cycle_count,
+            "handoff_created": self.handoff_created,
+            "current_pending_request_id": self.current_pending_request_id,
+            "current_cycle_index": self.current_cycle_index,
         }
+
+
+@dataclass(frozen=True)
+class _PendingApprovalHandoff:
+    approval_request: dict[str, Any]
+    node_index: int
+    completed_node_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "approval_request", deepcopy(self.approval_request))
+        object.__setattr__(self, "completed_node_ids", tuple(self.completed_node_ids))
 
 
 def resume_workflow_from_checkpoint(
@@ -236,6 +267,8 @@ def _persist_denied(
         checkpoint_mutated=True,
         action_permitted=False,
         outcome_uncertain=False,
+        approval_cycle_count=len(persisted.approval_cycle_history),
+        current_pending_request_id=persisted.pending_approval.request_id if persisted.pending_approval else None,
     )
 
 
@@ -314,6 +347,17 @@ def _execute_approved_resume(
         )
 
     resolver = _OneShotApprovedDecisionResolver(validation)
+    captured_handoffs: list[_PendingApprovalHandoff] = []
+
+    def capture_pending(approval_request: dict[str, Any], node_index: int, completed_node_ids: list[str]) -> None:
+        captured_handoffs.append(
+            _PendingApprovalHandoff(
+                approval_request=approval_request,
+                node_index=node_index,
+                completed_node_ids=tuple(completed_node_ids),
+            )
+        )
+
     try:
         _result, completed_node_ids, stopped = coordinator._run_from_index(
             state=state,
@@ -324,6 +368,8 @@ def _execute_approved_resume(
             approval_resolver=resolver,
             checkpoint_persistence_enabled=False,
             first_node_approval_request_id=validation.request_id,
+            pending_checkpoint_mode="return_only",
+            pending_approval_capture=capture_pending,
         )
     except Exception as exc:  # noqa: BLE001
         code = getattr(exc, "code", WORKFLOW_RESUME_TOOL_EXECUTION_FAILED)
@@ -347,6 +393,20 @@ def _execute_approved_resume(
     output_accepted = _output_accepted(state, validation.pending_node_id)
     node_result_recorded = state.get_node_result(validation.pending_node_id) is not None
     if stopped:
+        if captured_handoffs:
+            return _handoff_pending_approval(
+                executing,
+                checkpoint_store=checkpoint_store,
+                workflow_spec=workflow_spec,
+                state=state,
+                completed_node_ids=completed_node_ids,
+                handoff=captured_handoffs[-1],
+                claim_owner=claim_owner,
+                action_invoked=action_invoked,
+                output_accepted=output_accepted,
+                node_result_recorded=node_result_recorded,
+                reference_writer=reference_writer,
+            )
         error_code = _last_error_code(state) or WORKFLOW_RESUME_TOOL_EXECUTION_FAILED
         if error_code == WORKFLOW_RESUME_FOLLOWUP_PENDING_UNSUPPORTED:
             return _finalize_failed(
@@ -403,10 +463,18 @@ class _OneShotApprovedDecisionResolver:
 
     def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
         if self.consumed:
-            raise WorkflowResumeExecutionError(
-                "follow-up approval during resume is unsupported",
-                code=WORKFLOW_RESUME_FOLLOWUP_PENDING_UNSUPPORTED,
-            )
+            return {
+                "approval_action": request["approval_action"],
+                "kind": _APPROVAL_DECISION_KIND,
+                "node_id": request["node_id"],
+                "payload_hash": request["payload_hash"],
+                "request_id": request["request_id"],
+                "risk_level": request["risk_level"],
+                "schema_hash": request["schema_hash"],
+                "status": "pending",
+                "tool_name": request["tool_name"],
+                "workflow_run_id": request["workflow_run_id"],
+            }
         expected = {
             "request_id": self._validation.request_id,
             "workflow_run_id": self._validation.workflow_run_id,
@@ -443,6 +511,122 @@ class _OneShotApprovedDecisionResolver:
         return payload
 
 
+def _handoff_pending_approval(
+    executing: WorkflowCheckpoint,
+    *,
+    checkpoint_store: WorkflowCheckpointStore,
+    workflow_spec: WorkflowSpec,
+    state: AgentState,
+    completed_node_ids: tuple[str, ...],
+    handoff: _PendingApprovalHandoff,
+    claim_owner: str,
+    action_invoked: bool,
+    output_accepted: bool,
+    node_result_recorded: bool,
+    reference_writer: Callable[[Any, Mapping[str, Any]], str] | None,
+) -> WorkflowResumeExecutionResult:
+    try:
+        nodes = workflow_spec.execution_nodes()
+        if handoff.node_index < 0 or handoff.node_index >= len(nodes):
+            raise WorkflowResumeExecutionError("handoff pending node is invalid", code=WORKFLOW_RESUME_HANDOFF_PENDING_INVALID)
+        pending_node = nodes[handoff.node_index]
+        pending = _pending_record_from_request(handoff.approval_request)
+        if pending.node_id != pending_node.id:
+            raise WorkflowResumeExecutionError("handoff pending binding mismatch", code=WORKFLOW_RESUME_HANDOFF_PENDING_INVALID)
+        if pending.node_id in completed_node_ids:
+            raise WorkflowResumeExecutionError("handoff pending node is already completed", code=WORKFLOW_RESUME_HANDOFF_PENDING_INVALID)
+        if handoff.node_index <= executing.next_node_index:
+            raise WorkflowResumeExecutionError("handoff pending node index must advance", code=WORKFLOW_RESUME_HANDOFF_PENDING_INVALID)
+        records = _snapshot_completed_records(
+            state,
+            workflow_spec=workflow_spec,
+            completed_node_ids=completed_node_ids,
+            reference_writer=reference_writer,
+        )
+        target_revision = executing.revision + 1
+        cycle = _approval_cycle_from_executing(
+            executing,
+            cycle_status="completed",
+            ended_revision=target_revision,
+            next_node_index_after=handoff.node_index,
+            error_code=None,
+        )
+        action_results = _bind_handoff_action_records(
+            state.action_results,
+            request_id=pending.request_id,
+            checkpoint_id=executing.checkpoint_id,
+            checkpoint_revision=target_revision,
+        )
+        stage_events = _bind_handoff_stage_events(
+            state.stage_events,
+            request_id=pending.request_id,
+            checkpoint_id=executing.checkpoint_id,
+            checkpoint_revision=target_revision,
+        )
+        candidate = replace(
+            executing,
+            checkpoint_version=WORKFLOW_CHECKPOINT_VERSION,
+            status="pending_approval",
+            pending_approval=pending,
+            approval_decision=None,
+            execution_claim=None,
+            pending_node_id=pending.node_id,
+            completed_node_ids=list(completed_node_ids),
+            failed_node_id=None,
+            next_node_index=handoff.node_index,
+            action_results=action_results,
+            verification_notes=list(state.verification_notes),
+            stage_events=stage_events,
+            last_error_code=None,
+            last_error_message=None,
+            node_result_records=records,
+            approval_cycle_history=(*executing.approval_cycle_history, cycle),
+        )
+        persisted = checkpoint_store.save(candidate, expected_revision=executing.revision)
+    except WorkflowCheckpointError as exc:
+        code = WORKFLOW_RESUME_HANDOFF_REVISION_CONFLICT if exc.code == WORKFLOW_CHECKPOINT_REVISION_CONFLICT else WORKFLOW_RESUME_HANDOFF_FINALIZE_FAILED
+        return _uncertain_result(
+            executing,
+            claim_owner=claim_owner,
+            action_invoked=action_invoked,
+            output_accepted=output_accepted,
+            node_result_recorded=node_result_recorded,
+            error_code=code,
+        )
+    except Exception:  # noqa: BLE001
+        return _uncertain_result(
+            executing,
+            claim_owner=claim_owner,
+            action_invoked=action_invoked,
+            output_accepted=output_accepted,
+            node_result_recorded=node_result_recorded,
+            error_code=WORKFLOW_RESUME_HANDOFF_SNAPSHOT_FAILED,
+        )
+    return WorkflowResumeExecutionResult(
+        checkpoint_id=persisted.checkpoint_id,
+        previous_revision=executing.revision,
+        current_revision=persisted.revision,
+        final_status="pending_approval",
+        decision_status="approved",
+        pending_node_id=persisted.pending_node_id or "",
+        tool_name=persisted.pending_approval.tool_name if persisted.pending_approval else "",
+        claim_id=cycle.execution_claim.execution_id,
+        claimed_by=claim_owner,
+        action_invoked=action_invoked,
+        output_accepted=output_accepted,
+        node_result_recorded=node_result_recorded,
+        next_node_index=persisted.next_node_index,
+        completed_node_ids=tuple(persisted.completed_node_ids),
+        checkpoint_mutated=True,
+        action_permitted=True,
+        outcome_uncertain=False,
+        approval_cycle_count=len(persisted.approval_cycle_history),
+        handoff_created=True,
+        current_pending_request_id=persisted.pending_approval.request_id if persisted.pending_approval else None,
+        current_cycle_index=len(persisted.approval_cycle_history),
+    )
+
+
 def _finalize_completed(
     executing: WorkflowCheckpoint,
     *,
@@ -463,16 +647,16 @@ def _finalize_completed(
             completed_node_ids=completed_node_ids,
             reference_writer=reference_writer,
         )
-        result_hash = canonical_json_sha256(
-            {
-                "checkpoint_id": executing.checkpoint_id,
-                "completed_node_ids": list(completed_node_ids),
-                "status": "completed",
-            }
+        cycle = _approval_cycle_from_executing(
+            executing,
+            cycle_status="completed",
+            ended_revision=executing.revision + 1,
+            next_node_index_after=len(workflow_spec.execution_nodes()),
+            error_code=None,
         )
-        claim = replace(executing.execution_claim, status="completed", consumed_at=_utc_now(), result_hash=result_hash)
         candidate = replace(
             executing,
+            checkpoint_version=WORKFLOW_CHECKPOINT_VERSION,
             status="completed",
             pending_approval=None,
             pending_node_id=None,
@@ -482,10 +666,12 @@ def _finalize_completed(
             action_results=list(state.action_results),
             verification_notes=list(state.verification_notes),
             stage_events=deepcopy(state.stage_events),
-            execution_claim=claim,
+            approval_decision=None,
+            execution_claim=None,
             last_error_code=None,
             last_error_message=None,
             node_result_records=records,
+            approval_cycle_history=(*executing.approval_cycle_history, cycle),
         )
         persisted = checkpoint_store.save(candidate, expected_revision=executing.revision)
     except Exception as exc:  # noqa: BLE001
@@ -515,6 +701,8 @@ def _finalize_completed(
         checkpoint_mutated=True,
         action_permitted=True,
         outcome_uncertain=False,
+        approval_cycle_count=len(persisted.approval_cycle_history),
+        current_cycle_index=len(persisted.approval_cycle_history) - 1,
     )
 
 
@@ -541,12 +729,22 @@ def _finalize_failed(
             completed_node_ids=completed_node_ids,
             reference_writer=reference_writer,
         )
-        pending_completed = executing.pending_node_id in completed_node_ids
+        cycle_status = WORKFLOW_RESUME_OUTPUT_REJECTED if error_code == WORKFLOW_RESUME_OUTPUT_REJECTED else "failed"
+        cycle = _approval_cycle_from_executing(
+            executing,
+            cycle_status="output_rejected" if cycle_status == WORKFLOW_RESUME_OUTPUT_REJECTED else "failed",
+            ended_revision=executing.revision + 1,
+            next_node_index_after=_index_for_node(workflow_spec, failed_node_id),
+            error_code=error_code,
+        )
         candidate = replace(
             executing,
+            checkpoint_version=WORKFLOW_CHECKPOINT_VERSION,
             status="failed",
-            pending_approval=None if pending_completed else executing.pending_approval,
-            pending_node_id=None if pending_completed else executing.pending_node_id,
+            pending_approval=None,
+            approval_decision=None,
+            execution_claim=None,
+            pending_node_id=None,
             completed_node_ids=list(completed_node_ids),
             failed_node_id=failed_node_id,
             next_node_index=_index_for_node(workflow_spec, failed_node_id),
@@ -556,6 +754,7 @@ def _finalize_failed(
             last_error_code=_safe_code(error_code),
             last_error_message=_safe_message(error_code),
             node_result_records=records,
+            approval_cycle_history=(*executing.approval_cycle_history, cycle),
         )
         persisted = checkpoint_store.save(candidate, expected_revision=executing.revision)
     except Exception:  # noqa: BLE001
@@ -586,6 +785,8 @@ def _finalize_failed(
         action_permitted=True,
         outcome_uncertain=outcome_uncertain,
         error_code=_safe_code(error_code),
+        approval_cycle_count=len(persisted.approval_cycle_history),
+        current_cycle_index=len(persisted.approval_cycle_history) - 1,
     )
 
 
@@ -617,6 +818,8 @@ def _uncertain_result(
         action_permitted=True,
         outcome_uncertain=True,
         error_code=error_code,
+        approval_cycle_count=len(executing.approval_cycle_history),
+        current_cycle_index=len(executing.approval_cycle_history),
     )
 
 
@@ -664,6 +867,131 @@ def _snapshot_completed_records(
             continue
         records.append(snapshot_node_result(result, reference_writer=reference_writer))
     return tuple(records)
+
+
+def _pending_record_from_request(request: Mapping[str, Any]) -> PendingApprovalRecord:
+    try:
+        return PendingApprovalRecord(
+            request_id=_safe_identifier_from_mapping(request, "request_id"),
+            workflow_run_id=_safe_identifier_from_mapping(request, "workflow_run_id"),
+            node_id=_safe_identifier_from_mapping(request, "node_id"),
+            tool_name=_safe_text_from_mapping(request, "tool_name"),
+            risk_level=_safe_text_from_mapping(request, "risk_level"),
+            approval_action=_safe_text_from_mapping(request, "approval_action"),
+            payload_hash=_safe_text_from_mapping(request, "payload_hash"),
+            schema_hash=_safe_text_from_mapping(request, "schema_hash"),
+            created_at=_safe_text_from_mapping(request, "created_at"),
+            status=_safe_text_from_mapping(request, "status"),
+            payload_summary=deepcopy(request["payload_summary"]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise WorkflowResumeExecutionError("handoff pending record is invalid", code=WORKFLOW_RESUME_HANDOFF_PENDING_INVALID) from exc
+
+
+def _approval_cycle_from_executing(
+    executing: WorkflowCheckpoint,
+    *,
+    cycle_status: str,
+    ended_revision: int,
+    next_node_index_after: int,
+    error_code: str | None,
+) -> WorkflowApprovalCycleRecord:
+    if executing.pending_approval is None or executing.approval_decision is None or executing.execution_claim is None:
+        raise WorkflowResumeExecutionError("executing checkpoint cannot be archived", code=WORKFLOW_RESUME_HANDOFF_HISTORY_INVALID)
+    result_hash = canonical_json_sha256(
+        {
+            "checkpoint_id": executing.checkpoint_id,
+            "cycle_index": len(executing.approval_cycle_history),
+            "cycle_status": cycle_status,
+            "ended_revision": ended_revision,
+            "node_id": executing.pending_approval.node_id,
+        }
+    )
+    claim = replace(
+        executing.execution_claim,
+        status="completed" if cycle_status == "completed" else "abandoned",
+        consumed_at=_utc_now(),
+        result_hash=result_hash if cycle_status == "completed" else None,
+    )
+    return WorkflowApprovalCycleRecord(
+        cycle_version=1,
+        cycle_index=len(executing.approval_cycle_history),
+        pending_approval=executing.pending_approval,
+        approval_decision=executing.approval_decision,
+        execution_claim=claim,
+        cycle_status=cycle_status,
+        started_revision=executing.approval_decision.checkpoint_revision,
+        ended_revision=ended_revision,
+        completed_at=_utc_now(),
+        next_node_index_after=next_node_index_after,
+        error_code=_safe_code(error_code) if error_code is not None else None,
+    )
+
+
+def _bind_handoff_action_records(
+    action_results: list[Any],
+    *,
+    request_id: str,
+    checkpoint_id: str,
+    checkpoint_revision: int,
+) -> list[Any]:
+    bound: list[Any] = []
+    for item in action_results:
+        record = _parse_record(item)
+        if isinstance(record, dict) and record.get("request_id") == request_id:
+            record = dict(record)
+            record["checkpoint_id"] = checkpoint_id
+            record["checkpoint_revision"] = checkpoint_revision
+            record["checkpoint_persisted"] = True
+            record["resume_supported"] = True
+            bound.append(_json_record(record))
+            continue
+        if isinstance(record, dict) and record.get("approval_request_id") == request_id:
+            record = dict(record)
+            record["checkpoint_id"] = checkpoint_id
+            record["checkpoint_revision"] = checkpoint_revision
+            record["checkpoint_persisted"] = True
+            record["resume_supported"] = True
+            bound.append(_json_record(record))
+            continue
+        bound.append(item)
+    return bound
+
+
+def _bind_handoff_stage_events(
+    stage_events: list[dict[str, Any]],
+    *,
+    request_id: str,
+    checkpoint_id: str,
+    checkpoint_revision: int,
+) -> list[dict[str, Any]]:
+    bound: list[dict[str, Any]] = []
+    for event in stage_events:
+        item = deepcopy(event)
+        if item.get("request_id") == request_id:
+            item["checkpoint_id"] = checkpoint_id
+            item["checkpoint_revision"] = checkpoint_revision
+            item["checkpoint_persisted"] = True
+        bound.append(item)
+    return bound
+
+
+def _safe_identifier_from_mapping(value: Mapping[str, Any], key: str) -> str:
+    item = value[key]
+    if not isinstance(item, str):
+        raise WorkflowResumeExecutionError("handoff binding is invalid", code=WORKFLOW_RESUME_HANDOFF_PENDING_INVALID)
+    return item
+
+
+def _safe_text_from_mapping(value: Mapping[str, Any], key: str) -> str:
+    item = value[key]
+    if not isinstance(item, str):
+        raise WorkflowResumeExecutionError("handoff binding is invalid", code=WORKFLOW_RESUME_HANDOFF_PENDING_INVALID)
+    return item
+
+
+def _json_record(value: dict[str, Any]) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _pending_tool_context_matches(coordinator: TemplateCoordinator, validation: WorkflowResumeValidationResult) -> bool:

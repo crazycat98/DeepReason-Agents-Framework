@@ -240,6 +240,7 @@ class TemplateCoordinator:
             workflow_input=workflow_input,
             approval_resolver=self.plugin_tool_approval_resolver,
             checkpoint_persistence_enabled=True,
+            pending_checkpoint_mode="persist",
         )
         return result
 
@@ -254,6 +255,8 @@ class TemplateCoordinator:
         approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         checkpoint_persistence_enabled: bool = True,
         first_node_approval_request_id: str | None = None,
+        pending_checkpoint_mode: str = "persist",
+        pending_approval_capture: Callable[[dict[str, Any], int, list[str]], None] | None = None,
     ) -> tuple[WorkflowResult, tuple[str, ...], bool]:
         nodes = self.workflow_spec.execution_nodes()
         if start_node_index < 0 or start_node_index > len(nodes):
@@ -285,6 +288,8 @@ class TemplateCoordinator:
                 approval_resolver=approval_resolver,
                 checkpoint_persistence_enabled=checkpoint_persistence_enabled,
                 approval_request_id_override=first_node_approval_request_id if node_index == start_node_index else None,
+                pending_checkpoint_mode=pending_checkpoint_mode,
+                pending_approval_capture=pending_approval_capture,
             )
             state.stage_events.append(
                 {
@@ -327,6 +332,8 @@ class TemplateCoordinator:
         approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         checkpoint_persistence_enabled: bool = True,
         approval_request_id_override: str | None = None,
+        pending_checkpoint_mode: str = "persist",
+        pending_approval_capture: Callable[[dict[str, Any], int, list[str]], None] | None = None,
     ) -> bool:
         if node.handler_kind == "plugin_tool":
             return self._plugin_tool_node(
@@ -339,6 +346,8 @@ class TemplateCoordinator:
                 approval_resolver=approval_resolver,
                 checkpoint_persistence_enabled=checkpoint_persistence_enabled,
                 approval_request_id_override=approval_request_id_override,
+                pending_checkpoint_mode=pending_checkpoint_mode,
+                pending_approval_capture=pending_approval_capture,
             )
         handler = getattr(self, f"_{node.handler}", None)
         if handler is None:
@@ -358,6 +367,8 @@ class TemplateCoordinator:
         approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         checkpoint_persistence_enabled: bool = True,
         approval_request_id_override: str | None = None,
+        pending_checkpoint_mode: str = "persist",
+        pending_approval_capture: Callable[[dict[str, Any], int, list[str]], None] | None = None,
     ) -> bool:
         state.action_results.append(f"plugin_tool node {node.id} requested handler {node.handler}")
         tool_name = str(node.handler or "").strip()
@@ -581,6 +592,10 @@ class TemplateCoordinator:
                 payload_hash=payload_hash,
                 schema_hash=schema_hash,
                 payload=payload_copy,
+                resume_supported=(
+                    (self.workflow_checkpoint_store is not None and checkpoint_persistence_enabled and pending_checkpoint_mode == "persist")
+                    or pending_checkpoint_mode == "return_only"
+                ),
             )
             if self.workflow_checkpoint_store is not None and checkpoint_persistence_enabled:
                 return self._plugin_tool_pending_checkpoint_path(
@@ -596,6 +611,7 @@ class TemplateCoordinator:
                     completed_node_ids=completed_node_ids,
                     node_index=node_index,
                     approval_resolver=approval_resolver,
+                    pending_approval_capture=pending_approval_capture,
                 )
             self._record_plugin_tool_approval_request(node, state, request=approval_request)
             if approval_resolver is None:
@@ -605,6 +621,7 @@ class TemplateCoordinator:
                     tool_name=tool_name,
                     risk_level=risk_level,
                     approval_request_id=request_id,
+                    resume_supported=bool(approval_request.get("resume_supported", False)),
                 )
                 return False
             try:
@@ -637,12 +654,15 @@ class TemplateCoordinator:
             self._record_plugin_tool_approval_decision(state, decision=decision)
             decision_status = decision["status"]
             if decision_status == "pending":
+                if pending_checkpoint_mode == "return_only" and pending_approval_capture is not None:
+                    pending_approval_capture(deepcopy(approval_request), node_index, list(completed_node_ids))
                 self._record_plugin_tool_interrupted(
                     node,
                     state,
                     tool_name=tool_name,
                     risk_level=risk_level,
                     approval_request_id=request_id,
+                    resume_supported=bool(approval_request.get("resume_supported", False)),
                 )
                 return False
             if decision_status == "denied":
@@ -861,6 +881,7 @@ class TemplateCoordinator:
         completed_node_ids: list[str],
         node_index: int,
         approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        pending_approval_capture: Callable[[dict[str, Any], int, list[str]], None] | None = None,
     ) -> bool:
         if approval_resolver is None:
             return self._persist_pending_plugin_tool_checkpoint(
@@ -903,6 +924,8 @@ class TemplateCoordinator:
             return False
         decision_status = decision["status"]
         if decision_status == "pending":
+            if pending_approval_capture is not None:
+                pending_approval_capture(deepcopy(approval_request), node_index, list(completed_node_ids))
             return self._persist_pending_plugin_tool_checkpoint(
                 node,
                 state,
@@ -1004,6 +1027,7 @@ class TemplateCoordinator:
             checkpoint_id=checkpoint_id,
             checkpoint_revision=checkpoint_revision,
             checkpoint_persisted=True,
+            resume_supported=bool(public_request.get("resume_supported", False)),
         )
         planned_action_results = [
             *state.action_results,
@@ -1042,15 +1066,7 @@ class TemplateCoordinator:
                 verification_notes=list(state.verification_notes),
                 stage_events=planned_stage_events,
                 pending_approval=_pending_approval_record_from_request(approval_request),
-                approval_decision=(
-                    _approval_decision_record_from_decision(
-                        decision,
-                        checkpoint_id=checkpoint_id,
-                        checkpoint_revision=checkpoint_revision,
-                    )
-                    if decision is not None
-                    else None
-                ),
+                approval_decision=None,
                 execution_claim=None,
                 last_error_code=None,
                 last_error_message=None,
@@ -1101,6 +1117,7 @@ class TemplateCoordinator:
             checkpoint_id=checkpoint_id,
             checkpoint_revision=checkpoint_revision,
             checkpoint_persisted=True,
+            resume_supported=bool(public_request.get("resume_supported", False)),
         )
         return False
 
@@ -1281,6 +1298,7 @@ class TemplateCoordinator:
         checkpoint_id: str | None = None,
         checkpoint_revision: int | None = None,
         checkpoint_persisted: bool | None = None,
+        resume_supported: bool = False,
     ) -> None:
         state.action_results.append(
             _safe_json_dumps(
@@ -1292,6 +1310,7 @@ class TemplateCoordinator:
                     checkpoint_id=checkpoint_id,
                     checkpoint_revision=checkpoint_revision,
                     checkpoint_persisted=checkpoint_persisted,
+                    resume_supported=resume_supported,
                 )
             )
         )
@@ -2109,6 +2128,7 @@ def _build_plugin_tool_approval_request(
     payload_hash: str,
     schema_hash: str,
     payload: dict[str, Any],
+    resume_supported: bool = False,
 ) -> dict[str, Any]:
     return {
         "approval_action": approval_action,
@@ -2118,7 +2138,7 @@ def _build_plugin_tool_approval_request(
         "payload_hash": payload_hash,
         "payload_summary": _summarize_plugin_tool_payload(payload),
         "request_id": request_id,
-        "resume_supported": False,
+        "resume_supported": bool(resume_supported),
         "risk_level": risk_level,
         "schema_hash": schema_hash,
         "schema_validation_status": "valid",
@@ -2159,6 +2179,7 @@ def _build_plugin_tool_interrupted_record(
     checkpoint_id: str | None = None,
     checkpoint_revision: int | None = None,
     checkpoint_persisted: bool | None = None,
+    resume_supported: bool = False,
 ) -> dict[str, Any]:
     record = {
         "approval_request_id": approval_request_id,
@@ -2166,7 +2187,7 @@ def _build_plugin_tool_interrupted_record(
         "error_message": _safe_error_message("Tool execution requires explicit approval; workflow stopped."),
         "kind": PLUGIN_TOOL_RECORD_KIND,
         "node_id": node.id,
-        "resume_supported": False,
+        "resume_supported": bool(resume_supported),
         "risk_level": risk_level,
         "stage": "approval",
         "status": "interrupted",
@@ -2364,7 +2385,7 @@ def _validate_plugin_tool_approval_decision(
         "node_id": request["node_id"],
         "payload_hash": request["payload_hash"],
         "request_id": request["request_id"],
-        "resume_supported": False,
+        "resume_supported": bool(request.get("resume_supported", False)),
         "risk_level": request["risk_level"],
         "schema_hash": request["schema_hash"],
         "status": status,

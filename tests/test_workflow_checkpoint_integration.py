@@ -92,6 +92,7 @@ class WorkflowCheckpointIntegrationTests(unittest.TestCase):
 
         self.assertEqual(_approval_request_kinds(result), ["plugin_tool_approval_request"])
         self.assertEqual(_execution_kinds(result), ["plugin_tool_execution"])
+        self.assertIs(_only_request(result)["resume_supported"], False)
         self.assertFalse((root / CHECKPOINT_DIRECTORY_NAME).exists())
 
     def test_store_creates_checkpoint_for_missing_resolver(self):
@@ -111,8 +112,8 @@ class WorkflowCheckpointIntegrationTests(unittest.TestCase):
         self.assertEqual(_decision_kinds(result), ["plugin_tool_approval_decision"])
         self.assertEqual(_execution_kinds(result), ["plugin_tool_execution"])
         self.assertEqual(checkpoint.status, "pending_approval")
-        self.assertIsNotNone(checkpoint.approval_decision)
-        self.assertEqual(checkpoint.approval_decision.status, "pending")
+        self.assertIsNone(checkpoint.approval_decision)
+        self.assertEqual(_only_decision(result)["status"], "pending")
 
     def test_approved_decision_creates_no_pending_checkpoint(self):
         result, store, root = _run_pending_workflow(resolver=lambda request: _decision(request, "approved"))
@@ -229,11 +230,12 @@ class WorkflowCheckpointIntegrationTests(unittest.TestCase):
         checkpoint = store.load(_only_request(result)["checkpoint_id"])
         self.assertEqual(checkpoint.pending_node_id, "tool_node")
 
-    def test_pending_checkpoint_is_v2(self):
+    def test_pending_checkpoint_is_v3_with_empty_history(self):
         result, store, _ = _run_pending_workflow(resolver=None)
         checkpoint = store.load(_only_request(result)["checkpoint_id"])
 
         self.assertEqual(checkpoint.checkpoint_version, WORKFLOW_CHECKPOINT_VERSION)
+        self.assertEqual(checkpoint.approval_cycle_history, ())
 
     def test_pending_checkpoint_records_empty_without_prior_node_result(self):
         result, store, _ = _run_pending_workflow(resolver=None, node_ids=["first", "second"])
@@ -486,14 +488,14 @@ class WorkflowCheckpointIntegrationTests(unittest.TestCase):
         self.assertEqual(checkpoint.pending_approval.payload_hash, request["payload_hash"])
         self.assertEqual(checkpoint.pending_approval.schema_hash, request["schema_hash"])
 
-    def test_resume_request_behavior_is_unchanged_by_node_result_records(self):
+    def test_checkpoint_backed_resume_supported_is_unchanged_by_node_result_records(self):
         result, _store, _ = _run_pending_workflow(
             resolver=None,
             node_ids=["first", "second"],
             output_specs={"first": _output_spec({"type": "object"}, persist="hash")},
         )
 
-        self.assertIs(_only_request(result)["resume_supported"], False)
+        self.assertIs(_only_request(result)["resume_supported"], True)
         self.assertEqual(_tool_action_calls(_store), 1)
 
     def test_checkpoint_contains_no_raw_payload(self):
@@ -647,10 +649,10 @@ class WorkflowCheckpointIntegrationTests(unittest.TestCase):
             coordinator = _coordinator(root, workflow_checkpoint_store=RecordingCheckpointStore(root))
             self.assertFalse(hasattr(coordinator, "resume_workflow"))
 
-    def test_resume_supported_remains_false(self):
+    def test_checkpoint_backed_declared_pending_marks_resume_supported(self):
         result, _store, _ = _run_pending_workflow(resolver=None)
-        self.assertIs(_only_request(result)["resume_supported"], False)
-        self.assertIs(_only_execution(result)["resume_supported"], False)
+        self.assertIs(_only_request(result)["resume_supported"], True)
+        self.assertIs(_only_execution(result)["resume_supported"], True)
 
     def test_workflow_contains_no_hcc_tool_names(self):
         result, _store, _ = _run_pending_workflow(resolver=None)

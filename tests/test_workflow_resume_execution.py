@@ -23,7 +23,6 @@ from reasoning_agent_template.workflow_resume import WorkflowResumeRequest
 from reasoning_agent_template.workflow_resume_execution import (
     WORKFLOW_RESUME_CLAIM_OWNER_INVALID,
     WORKFLOW_RESUME_EXECUTION_IN_PROGRESS,
-    WORKFLOW_RESUME_FOLLOWUP_PENDING_UNSUPPORTED,
     WORKFLOW_RESUME_REVISION_CONFLICT,
     WORKFLOW_RESUME_TOOL_BINDING_MISMATCH,
     WorkflowResumeExecutionError,
@@ -73,7 +72,11 @@ class WorkflowResumeExecutionTests(unittest.TestCase):
         self.assertEqual(len(ctx.calls), 1)
         self.assertEqual(ctx.calls[0], {})
         self.assertEqual(saved.status, "completed")
-        self.assertEqual(saved.execution_claim.status, "completed")
+        self.assertIsNone(saved.pending_approval)
+        self.assertIsNone(saved.approval_decision)
+        self.assertIsNone(saved.execution_claim)
+        self.assertEqual(len(saved.approval_cycle_history), 1)
+        self.assertEqual(saved.approval_cycle_history[0].execution_claim.status, "completed")
         self.assertEqual(saved.completed_node_ids, ["tool_node"])
 
     def test_stale_revision_does_not_execute_tool(self):
@@ -261,7 +264,7 @@ class WorkflowResumeExecutionTests(unittest.TestCase):
         self.assertFalse(result.output_accepted)
         self.assertEqual(saved.status, "failed")
 
-    def test_followup_approval_fails_closed_without_new_checkpoint(self):
+    def test_followup_approval_handoffs_without_new_checkpoint(self):
         nodes = [
             plugin_node("tool_node", "demo_tool", input_bindings=[input_binding("value", "/value")], output_spec=output_spec()),
             plugin_node("second_node", "second_tool", input_bindings=[], output_spec=output_spec()),
@@ -280,11 +283,126 @@ class WorkflowResumeExecutionTests(unittest.TestCase):
             after_paths = sorted((ctx.root / ".runtime" / "workflow_checkpoints").glob("*.json"))
             saved = ctx.store.load(checkpoint.checkpoint_id)
 
-        self.assertEqual(result.final_status, "failed")
-        self.assertEqual(result.error_code, WORKFLOW_RESUME_FOLLOWUP_PENDING_UNSUPPORTED)
+        self.assertEqual(result.final_status, "pending_approval")
+        self.assertTrue(result.handoff_created)
+        self.assertIsNone(result.error_code)
         self.assertEqual(before_paths, after_paths)
-        self.assertEqual(saved.approval_decision.request_id, checkpoint.pending_approval.request_id)
-        self.assertEqual(saved.execution_claim.execution_id, result.claim_id)
+        self.assertEqual(saved.status, "pending_approval")
+        self.assertEqual(saved.checkpoint_id, checkpoint.checkpoint_id)
+        self.assertEqual(saved.pending_node_id, "second_node")
+        self.assertEqual(saved.pending_approval.tool_name, "second_tool")
+        self.assertIsNone(saved.approval_decision)
+        self.assertIsNone(saved.execution_claim)
+        self.assertEqual(len(saved.approval_cycle_history), 1)
+        self.assertEqual(saved.approval_cycle_history[0].pending_approval.request_id, checkpoint.pending_approval.request_id)
+        self.assertEqual(saved.completed_node_ids, ["tool_node"])
+        self.assertEqual([record.node_id for record in saved.node_result_records], ["tool_node"])
+
+    def test_second_resume_executes_after_handoff_without_replaying_first(self):
+        nodes = [
+            plugin_node("tool_node", "demo_tool", input_bindings=[input_binding("value", "/value")], output_spec=output_spec()),
+            plugin_node("second_node", "second_tool", input_bindings=[], output_spec=output_spec()),
+        ]
+        with resume_workspace(nodes=nodes) as ctx:
+            checkpoint = ctx.create_pending(payload={"value": 1})
+            first = resume_workflow_from_checkpoint(
+                _request(checkpoint),
+                workflow_spec=ctx.spec,
+                checkpoint_store=ctx.store,
+                coordinator=ctx.coordinator(),
+                workflow_input={"value": 1},
+                claim_owner="runner-1",
+            )
+            handoff = ctx.store.load(checkpoint.checkpoint_id)
+            second = resume_workflow_from_checkpoint(
+                _request(handoff),
+                workflow_spec=ctx.spec,
+                checkpoint_store=ctx.store,
+                coordinator=ctx.coordinator(),
+                claim_owner="runner-2",
+            )
+            saved = ctx.store.load(checkpoint.checkpoint_id)
+
+        self.assertEqual(first.final_status, "pending_approval")
+        self.assertEqual(second.final_status, "completed")
+        self.assertEqual(ctx.calls, [{"value": 1}, ("second_tool", {})])
+        self.assertEqual(saved.status, "completed")
+        self.assertIsNone(saved.pending_approval)
+        self.assertIsNone(saved.approval_decision)
+        self.assertIsNone(saved.execution_claim)
+        self.assertEqual([cycle.cycle_index for cycle in saved.approval_cycle_history], [0, 1])
+        self.assertEqual([cycle.pending_approval.node_id for cycle in saved.approval_cycle_history], ["tool_node", "second_node"])
+
+    def test_three_approval_cycles_are_supported_without_replay(self):
+        nodes = [
+            plugin_node("tool_node", "demo_tool", input_bindings=[], output_spec=output_spec()),
+            plugin_node("second_node", "second_tool", input_bindings=[], output_spec=output_spec()),
+            plugin_node("third_node", "third_tool", input_bindings=[], output_spec=output_spec()),
+        ]
+        with resume_workspace(nodes=nodes) as ctx:
+            checkpoint = ctx.create_pending()
+            first = resume_workflow_from_checkpoint(
+                _request(checkpoint),
+                workflow_spec=ctx.spec,
+                checkpoint_store=ctx.store,
+                coordinator=ctx.coordinator(),
+                claim_owner="runner-1",
+            )
+            second_pending = ctx.store.load(checkpoint.checkpoint_id)
+            second = resume_workflow_from_checkpoint(
+                _request(second_pending),
+                workflow_spec=ctx.spec,
+                checkpoint_store=ctx.store,
+                coordinator=ctx.coordinator(),
+                claim_owner="runner-2",
+            )
+            third_pending = ctx.store.load(checkpoint.checkpoint_id)
+            third = resume_workflow_from_checkpoint(
+                _request(third_pending),
+                workflow_spec=ctx.spec,
+                checkpoint_store=ctx.store,
+                coordinator=ctx.coordinator(),
+                claim_owner="runner-3",
+            )
+            saved = ctx.store.load(checkpoint.checkpoint_id)
+
+        self.assertEqual(first.final_status, "pending_approval")
+        self.assertEqual(second.final_status, "pending_approval")
+        self.assertEqual(third.final_status, "completed")
+        self.assertEqual(ctx.calls, [{}, ("second_tool", {}), ("third_tool", {})])
+        self.assertEqual([cycle.cycle_index for cycle in saved.approval_cycle_history], [0, 1, 2])
+        self.assertEqual([cycle.pending_approval.node_id for cycle in saved.approval_cycle_history], ["tool_node", "second_node", "third_node"])
+
+    def test_denied_after_handoff_keeps_history_and_does_not_claim(self):
+        nodes = [
+            plugin_node("tool_node", "demo_tool", input_bindings=[], output_spec=output_spec()),
+            plugin_node("second_node", "second_tool", input_bindings=[], output_spec=output_spec()),
+        ]
+        with resume_workspace(nodes=nodes) as ctx:
+            checkpoint = ctx.create_pending()
+            resume_workflow_from_checkpoint(
+                _request(checkpoint),
+                workflow_spec=ctx.spec,
+                checkpoint_store=ctx.store,
+                coordinator=ctx.coordinator(),
+                claim_owner="runner-1",
+            )
+            pending_b = ctx.store.load(checkpoint.checkpoint_id)
+            result = resume_workflow_from_checkpoint(
+                _request(pending_b, status="denied"),
+                workflow_spec=ctx.spec,
+                checkpoint_store=ctx.store,
+                coordinator=ctx.coordinator(),
+                claim_owner="runner-2",
+            )
+            saved = ctx.store.load(checkpoint.checkpoint_id)
+
+        self.assertEqual(result.final_status, "denied")
+        self.assertEqual(ctx.calls, [{}])
+        self.assertEqual(len(saved.approval_cycle_history), 1)
+        self.assertEqual(saved.pending_approval.node_id, "second_node")
+        self.assertEqual(saved.approval_decision.status, "denied")
+        self.assertIsNone(saved.execution_claim)
 
     def test_action_after_finalize_save_failure_is_uncertain_and_not_retried(self):
         with resume_workspace(store_cls=FailingFinalizeStore) as ctx:

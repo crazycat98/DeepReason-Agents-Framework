@@ -1067,7 +1067,7 @@ def _pending_checkpoint(
             payload_hash=EMPTY_OBJECT_HASH if payload_hash is None else payload_hash,
         )
     decision = approval_decision
-    if decision is None and status == "pending_approval":
+    if decision is None and status == "pending_approval" and checkpoint_version != WORKFLOW_CHECKPOINT_VERSION:
         decision = _decision_record("pending", checkpoint_id="chk_resume_1", workflow_run_id=pending.workflow_run_id, node_id=pending.node_id, tool_name=pending.tool_name)
     checkpoint = WorkflowCheckpoint(
         checkpoint_version=checkpoint_version,
