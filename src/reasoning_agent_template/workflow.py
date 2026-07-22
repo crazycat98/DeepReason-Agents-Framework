@@ -44,8 +44,10 @@ from reasoning_agent_template.workflow_spec import (
 from reasoning_agent_template.workflow_checkpoints import (
     ApprovalDecisionRecord,
     PendingApprovalRecord,
+    WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
     WORKFLOW_CHECKPOINT_REVISION_CONFLICT,
     WORKFLOW_CHECKPOINT_WORKSPACE_MISMATCH,
+    WORKFLOW_CHECKPOINT_VERSION,
     WorkflowCheckpoint,
     WorkflowCheckpointError,
     WorkflowCheckpointStore,
@@ -55,6 +57,10 @@ from reasoning_agent_template.workflow_checkpoints import (
 from reasoning_agent_template.workflow_mappings import (
     WorkflowMappingResolutionError,
     resolve_workflow_node_payload,
+)
+from reasoning_agent_template.workflow_node_result_checkpoints import (
+    CheckpointNodeResultRecord,
+    snapshot_node_result,
 )
 
 
@@ -193,6 +199,7 @@ class TemplateCoordinator:
         plugin_tool_payload_builder: Callable[[WorkflowNodeSpec, AgentState], dict[str, Any]] | None = None,
         plugin_tool_approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         workflow_checkpoint_store: WorkflowCheckpointStore | None = None,
+        checkpoint_node_result_reference_writer: Callable[[Any, Any], str] | None = None,
     ):
         self.config = config
         self.workspace_root = Path(workspace_root)
@@ -201,6 +208,7 @@ class TemplateCoordinator:
         self.plugin_tool_payload_builder = plugin_tool_payload_builder
         self.plugin_tool_approval_resolver = plugin_tool_approval_resolver
         self.workflow_checkpoint_store = workflow_checkpoint_store
+        self.checkpoint_node_result_reference_writer = checkpoint_node_result_reference_writer
         self.ledger = EvidenceLedger(self.workspace_root / "evidence" / "ledger.jsonl")
         self.gate_policy = GatePolicy(
             workspace_root=self.workspace_root,
@@ -962,10 +970,15 @@ class TemplateCoordinator:
             _build_plugin_tool_approval_request_event(node, public_request),
         ]
         try:
+            node_result_records = self._snapshot_completed_node_results_for_checkpoint(
+                state,
+                completed_node_ids=completed_node_ids,
+                pending_node_id=node.id,
+            )
             workflow_spec_hash = compute_workflow_spec_hash(self.workflow_spec.to_dict())
             created_at = utc_now()
             checkpoint = WorkflowCheckpoint(
-                checkpoint_version=1,
+                checkpoint_version=WORKFLOW_CHECKPOINT_VERSION,
                 checkpoint_id=checkpoint_id,
                 workflow_run_id=workflow_run_id,
                 workspace_fingerprint=checkpoint_store.workspace_fingerprint,
@@ -994,6 +1007,7 @@ class TemplateCoordinator:
                 execution_claim=None,
                 last_error_code=None,
                 last_error_message=None,
+                node_result_records=node_result_records,
             )
         except Exception as exc:
             self._record_plugin_tool_failure(
@@ -1042,6 +1056,47 @@ class TemplateCoordinator:
             checkpoint_persisted=True,
         )
         return False
+
+    def _snapshot_completed_node_results_for_checkpoint(
+        self,
+        state: AgentState,
+        *,
+        completed_node_ids: list[str],
+        pending_node_id: str,
+    ) -> tuple[CheckpointNodeResultRecord, ...]:
+        completed = set(completed_node_ids)
+        node_results = state.node_results
+        for node_id, result in node_results.items():
+            if result.status != "completed":
+                raise WorkflowCheckpointError(
+                    "checkpoint node result must be completed",
+                    code=WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
+                    field="node_result_records",
+                )
+            if node_id == pending_node_id:
+                raise WorkflowCheckpointError(
+                    "pending node result must not be snapshotted",
+                    code=WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
+                    field="node_result_records",
+                )
+            if node_id not in completed:
+                raise WorkflowCheckpointError(
+                    "checkpoint node result is outside completed nodes",
+                    code=WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
+                    field="node_result_records",
+                )
+        records: list[CheckpointNodeResultRecord] = []
+        for node_id in completed_node_ids:
+            result = node_results.get(node_id)
+            if result is None:
+                continue
+            records.append(
+                snapshot_node_result(
+                    result,
+                    reference_writer=self.checkpoint_node_result_reference_writer,
+                )
+            )
+        return tuple(records)
 
     def _record_plugin_tool_completed(
         self,

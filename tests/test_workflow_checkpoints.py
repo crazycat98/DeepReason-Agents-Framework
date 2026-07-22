@@ -9,6 +9,9 @@ from unittest.mock import patch
 from reasoning_agent_template.workflow_checkpoints import (
     CHECKPOINT_DIRECTORY_NAME,
     DEFAULT_MAX_CHECKPOINT_BYTES,
+    WORKFLOW_CHECKPOINT_NODE_RESULT_DUPLICATE,
+    WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
+    WORKFLOW_CHECKPOINT_VERSION,
     ApprovalDecisionRecord,
     ExecutionClaim,
     PendingApprovalRecord,
@@ -22,6 +25,8 @@ from reasoning_agent_template.workflow_checkpoints import (
     new_checkpoint_id,
     validate_checkpoint_transition,
 )
+from reasoning_agent_template.models import create_node_result
+from reasoning_agent_template.workflow_node_result_checkpoints import snapshot_node_result
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,11 +40,89 @@ T3 = "2026-01-01T00:00:03Z"
 
 
 class WorkflowCheckpointTests(unittest.TestCase):
+    def test_new_checkpoint_default_version_is_v2(self):
+        checkpoint = _checkpoint()
+
+        self.assertEqual(WORKFLOW_CHECKPOINT_VERSION, 2)
+        self.assertEqual(checkpoint.checkpoint_version, 2)
+        self.assertIn("node_result_records", checkpoint.to_dict())
+
     def test_checkpoint_round_trip(self):
         checkpoint = _checkpoint()
         restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
         self.assertEqual(restored, checkpoint)
         self.assertEqual(restored.to_dict(), checkpoint.to_dict())
+
+    def test_v2_empty_node_result_records_round_trip(self):
+        checkpoint = _checkpoint(node_result_records=())
+        restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
+
+        self.assertEqual(restored.node_result_records, ())
+        self.assertEqual(restored.to_dict()["node_result_records"], [])
+
+    def test_v2_multiple_node_result_records_round_trip(self):
+        records = (_node_record("first", output={"value": 1}), _node_record("second", output=None))
+        checkpoint = _checkpoint(node_result_records=records)
+        restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
+
+        self.assertEqual(restored.node_result_records, records)
+
+    def test_v2_node_result_record_order_is_preserved(self):
+        checkpoint = _checkpoint(node_result_records=(_node_record("first"), _node_record("second")))
+        restored = WorkflowCheckpoint.from_dict(checkpoint.to_dict())
+
+        self.assertEqual([record.node_id for record in restored.node_result_records], ["first", "second"])
+
+    def test_v2_duplicate_node_result_record_ids_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _checkpoint(node_result_records=(_node_record("first"), _node_record("first")))
+
+        self.assertEqual(ctx.exception.code, WORKFLOW_CHECKPOINT_NODE_RESULT_DUPLICATE)
+
+    def test_v2_node_result_record_type_error_rejected(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _checkpoint(node_result_records=[_node_record("first")])
+
+        self.assertEqual(ctx.exception.code, WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID)
+
+    def test_v2_invalid_node_result_record_rejected(self):
+        data = _checkpoint().to_dict()
+        data["node_result_records"] = [{"not": "a checkpoint node result"}]
+
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            WorkflowCheckpoint.from_dict(data)
+
+        self.assertEqual(ctx.exception.code, WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID)
+
+    def test_v2_missing_node_result_records_rejected(self):
+        data = _checkpoint().to_dict()
+        del data["node_result_records"]
+
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            WorkflowCheckpoint.from_dict(data)
+
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_invalid")
+
+    def test_v1_old_payload_still_loads_with_empty_records(self):
+        legacy = _checkpoint(checkpoint_version=1).to_dict()
+        restored = WorkflowCheckpoint.from_dict(legacy)
+
+        self.assertEqual(restored.checkpoint_version, 1)
+        self.assertEqual(restored.node_result_records, ())
+
+    def test_v1_to_dict_does_not_output_node_result_records(self):
+        legacy = _checkpoint(checkpoint_version=1)
+
+        self.assertNotIn("node_result_records", legacy.to_dict())
+
+    def test_v1_with_node_result_records_field_rejected(self):
+        legacy = _checkpoint(checkpoint_version=1).to_dict()
+        legacy["node_result_records"] = []
+
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            WorkflowCheckpoint.from_dict(legacy)
+
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_invalid")
 
     def test_pending_approval_round_trip(self):
         record = _pending_record()
@@ -76,10 +159,64 @@ class WorkflowCheckpointTests(unittest.TestCase):
 
     def test_unsupported_version_rejected(self):
         data = _checkpoint().to_dict()
-        data["checkpoint_version"] = 2
+        data["checkpoint_version"] = 3
         with self.assertRaises(WorkflowCheckpointError) as ctx:
             WorkflowCheckpoint.from_dict(data)
         self.assertEqual(ctx.exception.code, "workflow_checkpoint_version_unsupported")
+
+    def test_bool_checkpoint_version_rejected(self):
+        data = _checkpoint().to_dict()
+        data["checkpoint_version"] = True
+
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            WorkflowCheckpoint.from_dict(data)
+
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_version_unsupported")
+
+    def test_record_inline_none_round_trip(self):
+        checkpoint = _checkpoint(node_result_records=(_node_record("first", output=None, persist="inline"),))
+        restored = WorkflowCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict(), sort_keys=True)))
+
+        self.assertTrue(restored.node_result_records[0].has_inline_output)
+        self.assertIsNone(restored.node_result_records[0].inline_output)
+
+    def test_record_safe_summary_does_not_leak_output_or_reference(self):
+        checkpoint = _checkpoint(node_result_records=(_node_record("first", output={"secret": "PATIENT-123"}, persist="reference"),))
+        safe = checkpoint.node_result_records[0].safe_to_dict()
+
+        self.assertNotIn("PATIENT-123", json.dumps(safe))
+        self.assertNotIn("output_reference", safe)
+
+    def test_checkpoint_repr_and_error_do_not_leak_node_result_output_or_reference(self):
+        checkpoint = _checkpoint(node_result_records=(_node_record("first", output={"secret": "PATIENT-123"}, persist="reference"),))
+        self.assertNotIn("PATIENT-123", repr(checkpoint))
+        self.assertNotIn("ref_secret", repr(checkpoint))
+
+        data = checkpoint.to_dict()
+        data["node_result_records"][0]["inline_output"] = {"secret": "PATIENT-123"}
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            WorkflowCheckpoint.from_dict(data)
+        self.assertNotIn("PATIENT-123", str(ctx.exception))
+        self.assertNotIn("ref_secret", str(ctx.exception))
+
+    def test_v2_node_result_records_participate_in_size_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root, max_checkpoint_bytes=600)
+            checkpoint = _checkpoint(
+                workspace_root=root,
+                node_result_records=(_node_record("first", output="x" * 700, persist="inline"),),
+            )
+            with self.assertRaises(WorkflowCheckpointError) as ctx:
+                store.create(checkpoint)
+
+        self.assertEqual(ctx.exception.code, "workflow_checkpoint_too_large")
+
+    def test_v2_node_result_records_participate_in_sensitive_scan(self):
+        checkpoint = _checkpoint(node_result_records=(_node_record("first", output={"features": {"value": 1}}, persist="inline"),))
+
+        with self.assertRaises(WorkflowCheckpointError):
+            checkpoint.to_dict()
 
     def test_invalid_status_rejected(self):
         data = _checkpoint().to_dict()
@@ -576,13 +713,14 @@ def _checkpoint(*, workspace_root: Path | None = None, **overrides):
         "action_results": [],
         "approval_decision": None,
         "checkpoint_id": "chk_1",
-        "checkpoint_version": 1,
+        "checkpoint_version": WORKFLOW_CHECKPOINT_VERSION,
         "completed_node_ids": [],
         "created_at": T0,
         "execution_claim": None,
         "failed_node_id": None,
         "last_error_code": None,
         "last_error_message": None,
+        "node_result_records": (),
         "next_node_index": 0,
         "pending_approval": None,
         "pending_node_id": None,
@@ -597,6 +735,19 @@ def _checkpoint(*, workspace_root: Path | None = None, **overrides):
     }
     data.update(overrides)
     return WorkflowCheckpoint(**data)
+
+
+def _node_record(node_id: str, *, output=None, persist="hash"):
+    result = create_node_result(
+        node_id=node_id,
+        status="completed",
+        output=output,
+        output_schema={"type": "object"} if isinstance(output, dict) else None,
+        sensitivity="internal",
+        persist=persist,
+        created_at=T0,
+    )
+    return snapshot_node_result(result, reference_writer=lambda _output, _metadata: "ref_secret")
 
 
 def _pending_record(**overrides):

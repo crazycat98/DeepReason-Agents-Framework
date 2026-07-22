@@ -3,16 +3,19 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
 from reasoning_agent_template.config import AgentConfig
+from reasoning_agent_template.models import create_node_result
 from reasoning_agent_template.runtime import RuntimeTool
 from reasoning_agent_template.workflow import TemplateCoordinator
 from reasoning_agent_template.workflow_spec import load_workflow_spec
 from reasoning_agent_template.workflow_checkpoints import (
     CHECKPOINT_DIRECTORY_NAME,
+    WORKFLOW_CHECKPOINT_VERSION,
     WorkflowCheckpointStore,
     compute_workflow_spec_hash,
     new_checkpoint_id,
@@ -226,6 +229,273 @@ class WorkflowCheckpointIntegrationTests(unittest.TestCase):
         checkpoint = store.load(_only_request(result)["checkpoint_id"])
         self.assertEqual(checkpoint.pending_node_id, "tool_node")
 
+    def test_pending_checkpoint_is_v2(self):
+        result, store, _ = _run_pending_workflow(resolver=None)
+        checkpoint = store.load(_only_request(result)["checkpoint_id"])
+
+        self.assertEqual(checkpoint.checkpoint_version, WORKFLOW_CHECKPOINT_VERSION)
+
+    def test_pending_checkpoint_records_empty_without_prior_node_result(self):
+        result, store, _ = _run_pending_workflow(resolver=None, node_ids=["first", "second"])
+        checkpoint = store.load(_only_request(result)["checkpoint_id"])
+
+        self.assertEqual(checkpoint.completed_node_ids, ["first"])
+        self.assertEqual(checkpoint.node_result_records, ())
+
+    def test_pending_checkpoint_persists_prior_inline_result(self):
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "object"}, persist="inline")},
+            tool_outputs={"low_tool": {"ok": True, "value": 7}},
+        )
+        checkpoint = store.load(_only_request(result)["checkpoint_id"])
+        record = checkpoint.node_result_records[0]
+
+        self.assertEqual(record.node_id, "first")
+        self.assertEqual(record.storage_kind, "inline")
+        self.assertEqual(record.inline_output, {"ok": True, "value": 7})
+
+    def test_pending_checkpoint_persists_prior_inline_none(self):
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "null"}, persist="inline")},
+            tool_outputs={"low_tool": None},
+        )
+        checkpoint = store.load(_only_request(result)["checkpoint_id"])
+        record = checkpoint.node_result_records[0]
+
+        self.assertTrue(record.has_inline_output)
+        self.assertIsNone(record.inline_output)
+        self.assertEqual(record.storage_kind, "inline")
+
+    def test_pending_checkpoint_persists_prior_hash_without_inline_output(self):
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "object"}, persist="hash")},
+            tool_outputs={"low_tool": {"ok": True, "value": 7}},
+        )
+        checkpoint = store.load(_only_request(result)["checkpoint_id"])
+        record = checkpoint.node_result_records[0]
+
+        self.assertEqual(record.storage_kind, "hash")
+        self.assertIsNone(record.inline_output)
+        self.assertFalse(record.has_inline_output)
+
+    def test_pending_checkpoint_persists_prior_none_metadata_record(self):
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "object"}, persist="none")},
+            tool_outputs={"low_tool": {"ok": True, "value": 7}},
+        )
+        checkpoint = store.load(_only_request(result)["checkpoint_id"])
+        record = checkpoint.node_result_records[0]
+
+        self.assertEqual(record.storage_kind, "none")
+        self.assertIsNone(record.output_hash)
+
+    def test_pending_checkpoint_persists_prior_reference_result(self):
+        writer_calls = []
+
+        def writer(output, metadata):
+            writer_calls.append((output, dict(metadata)))
+            return "ref_01"
+
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "object"}, persist="reference")},
+            tool_outputs={"low_tool": {"ok": True, "value": 7}},
+            checkpoint_node_result_reference_writer=writer,
+        )
+        checkpoint = store.load(_only_request(result)["checkpoint_id"])
+        record = checkpoint.node_result_records[0]
+
+        self.assertEqual(record.storage_kind, "reference")
+        self.assertEqual(record.output_reference, "ref_01")
+        self.assertEqual(writer_calls[0][0], {"ok": True, "value": 7})
+        self.assertEqual(writer_calls[0][1]["node_id"], "first")
+
+    def test_reference_writer_called_once(self):
+        calls = []
+
+        _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "object"}, persist="reference")},
+            checkpoint_node_result_reference_writer=lambda _output, _metadata: calls.append("called") or "ref_01",
+        )
+
+        self.assertEqual(calls, ["called"])
+
+    def test_reference_writer_missing_fails_closed_before_checkpoint_create(self):
+        result, store, root = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "object"}, persist="reference")},
+        )
+
+        self.assertEqual(store.create_calls, [])
+        self.assertFalse((root / CHECKPOINT_DIRECTORY_NAME).exists())
+        self.assertEqual(_approval_request_kinds(result), [])
+        self.assertEqual(_execution_kinds(result), ["plugin_tool_execution", "plugin_tool_execution"])
+
+    def test_reference_writer_exception_is_safely_wrapped(self):
+        def writer(_output, _metadata):
+            raise RuntimeError("PATIENT-SECRET writer detail")
+
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "object"}, persist="reference")},
+            tool_outputs={"low_tool": {"ok": True, "value": 7}},
+            checkpoint_node_result_reference_writer=writer,
+        )
+        text = json.dumps(result.state.action_results, ensure_ascii=False)
+
+        self.assertEqual(store.create_calls, [])
+        self.assertNotIn("PATIENT-SECRET", text)
+
+    def test_pending_node_result_fails_closed(self):
+        def inject_pending_result(state, event):
+            if event["kind"] == "stage_started" and event["stage"] == "second":
+                state.record_node_result(create_node_result(node_id="second", status="completed", output={"ok": True}))
+
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            event_callback=inject_pending_result,
+        )
+
+        self.assertEqual(store.create_calls, [])
+        self.assertEqual(_approval_request_kinds(result), [])
+
+    def test_records_preserve_completed_node_order(self):
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second", "third"],
+            pending_index=2,
+            output_specs={
+                "first": _output_spec({"type": "object"}, persist="hash"),
+                "second": _output_spec({"type": "object"}, persist="hash"),
+            },
+        )
+        checkpoint = store.load(_only_request(result)["checkpoint_id"])
+
+        self.assertEqual(checkpoint.completed_node_ids, ["first", "second"])
+        self.assertEqual([record.node_id for record in checkpoint.node_result_records], ["first", "second"])
+
+    def test_completed_node_without_node_result_is_allowed(self):
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second", "third"],
+            pending_index=2,
+            output_specs={"second": _output_spec({"type": "object"}, persist="hash")},
+        )
+        checkpoint = store.load(_only_request(result)["checkpoint_id"])
+
+        self.assertEqual(checkpoint.completed_node_ids, ["first", "second"])
+        self.assertEqual([record.node_id for record in checkpoint.node_result_records], ["second"])
+
+    def test_unknown_node_result_fails_closed(self):
+        def inject_unknown_result(state, event):
+            if event["kind"] == "stage_started" and event["stage"] == "second":
+                state.record_node_result(create_node_result(node_id="future", status="completed", output={"ok": True}))
+
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            event_callback=inject_unknown_result,
+        )
+
+        self.assertEqual(store.create_calls, [])
+        self.assertEqual(_approval_request_kinds(result), [])
+
+    def test_non_completed_node_result_fails_closed(self):
+        def inject_failed_result(state, event):
+            if event["kind"] == "stage_started" and event["stage"] == "second":
+                state.record_node_result(create_node_result(node_id="first", status="failed", output=None))
+
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            event_callback=inject_failed_result,
+        )
+
+        self.assertEqual(store.create_calls, [])
+        self.assertEqual(_approval_request_kinds(result), [])
+
+    def test_snapshot_failure_creates_no_partial_checkpoint(self):
+        result, store, root = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "object"}, persist="reference")},
+        )
+
+        self.assertEqual(store.create_calls, [])
+        self.assertFalse((root / CHECKPOINT_DIRECTORY_NAME).exists())
+        self.assertNotIn("checkpoint_id", json.dumps(result.state.action_results))
+
+    def test_checkpoint_store_none_does_not_call_reference_writer(self):
+        calls = []
+        with _workspace_with_workflow([
+            _plugin_node("first", "low_tool", output_spec=_output_spec({"type": "object"}, persist="reference")),
+            _plugin_node("second", "demo_tool"),
+        ], edges=[_edge("first", "second")]) as root:
+            result = _coordinator(
+                root,
+                tool_resolver=lambda name: _tool(name, risk_level="medium" if name == "demo_tool" else "low"),
+                plugin_tool_payload_builder=lambda _n, _s: {"value": 1},
+                checkpoint_node_result_reference_writer=lambda _output, _metadata: calls.append("called") or "ref_01",
+            ).run("goal")
+
+        self.assertEqual(calls, [])
+        self.assertEqual(_approval_request_kinds(result), ["plugin_tool_approval_request"])
+
+    def test_snapshot_failure_does_not_leak_raw_output_to_failure_records(self):
+        sentinel = "PATIENT-RAW-SECRET"
+
+        def inject_unknown_result(state, event):
+            if event["kind"] == "stage_started" and event["stage"] == "tool_node":
+                state.record_node_result(create_node_result(node_id="future", status="completed", output={"value": sentinel}))
+
+        result, store, _ = _run_pending_workflow(resolver=None, event_callback=inject_unknown_result)
+        text = json.dumps({"actions": result.state.action_results, "events": result.state.stage_events}, ensure_ascii=False)
+
+        self.assertEqual(store.create_calls, [])
+        self.assertNotIn(sentinel, text)
+
+    def test_approval_binding_is_unchanged_with_node_result_records(self):
+        result, store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "object"}, persist="hash")},
+        )
+        request = _only_request(result)
+        checkpoint = store.load(request["checkpoint_id"])
+
+        self.assertEqual(checkpoint.pending_approval.request_id, request["request_id"])
+        self.assertEqual(checkpoint.pending_approval.workflow_run_id, request["workflow_run_id"])
+        self.assertEqual(checkpoint.pending_approval.node_id, request["node_id"])
+        self.assertEqual(checkpoint.pending_approval.tool_name, request["tool_name"])
+        self.assertEqual(checkpoint.pending_approval.risk_level, request["risk_level"])
+        self.assertEqual(checkpoint.pending_approval.approval_action, request["approval_action"])
+        self.assertEqual(checkpoint.pending_approval.payload_hash, request["payload_hash"])
+        self.assertEqual(checkpoint.pending_approval.schema_hash, request["schema_hash"])
+
+    def test_resume_request_behavior_is_unchanged_by_node_result_records(self):
+        result, _store, _ = _run_pending_workflow(
+            resolver=None,
+            node_ids=["first", "second"],
+            output_specs={"first": _output_spec({"type": "object"}, persist="hash")},
+        )
+
+        self.assertIs(_only_request(result)["resume_supported"], False)
+        self.assertEqual(_tool_action_calls(_store), 1)
+
     def test_checkpoint_contains_no_raw_payload(self):
         result, store, _ = _run_pending_workflow(resolver=None)
         text = store.inner._checkpoint_path(_only_request(result)["checkpoint_id"]).read_text(encoding="utf-8")
@@ -401,11 +671,22 @@ def _run_pending_workflow(
     node_ids: list[str] | None = None,
     store_mode: str = "normal",
     payload: dict[str, Any] | None = None,
+    output_specs: dict[str, dict[str, Any]] | None = None,
+    tool_outputs: dict[str, Any] | None = None,
+    checkpoint_node_result_reference_writer: Callable[[Any, Any], str] | None = None,
+    event_callback: Callable[[Any, dict[str, Any]], None] | None = None,
+    pending_index: int | None = None,
 ) -> tuple[Any, RecordingCheckpointStore, Path]:
     node_ids = node_ids or ["tool_node"]
-    pending_index = 1 if len(node_ids) > 1 else 0
+    output_specs = output_specs or {}
+    tool_outputs = tool_outputs or {}
+    pending_index = pending_index if pending_index is not None else (1 if len(node_ids) > 1 else 0)
     nodes = [
-        _plugin_node(node_id, "demo_tool" if index == pending_index else "low_tool")
+        _plugin_node(
+            node_id,
+            "demo_tool" if index == pending_index else "low_tool",
+            output_spec=output_specs.get(node_id),
+        )
         for index, node_id in enumerate(node_ids)
     ]
     edges = [_edge(nodes[i]["id"], nodes[i + 1]["id"]) for i in range(len(nodes) - 1)]
@@ -413,16 +694,26 @@ def _run_pending_workflow(
     root = workspace.__enter__()
     store = RecordingCheckpointStore(root, mode=store_mode)
     calls: list[dict[str, Any]] = []
+
+    def tool_resolver(name):
+        def action(given):
+            calls.append(dict(given))
+            return deepcopy(tool_outputs.get(name, {"ok": True, "value": given.get("value", 1)}))
+
+        return _tool(
+            name,
+            risk_level="medium" if name == "demo_tool" else "low",
+            action=action,
+        )
+
     result = _coordinator(
         root,
         workflow_checkpoint_store=store,
-        tool_resolver=lambda name: _tool(
-            name,
-            risk_level="medium" if name == "demo_tool" else "low",
-            action=lambda given: calls.append(dict(given)) or {"ok": True, "value": given.get("value", 1)},
-        ),
+        tool_resolver=tool_resolver,
         plugin_tool_payload_builder=lambda _node, _state: {"value": 1} if payload is None else payload,
         plugin_tool_approval_resolver=resolver,
+        checkpoint_node_result_reference_writer=checkpoint_node_result_reference_writer,
+        event_callback=event_callback,
     ).run("goal")
     store._workflow_workspace = workspace  # type: ignore[attr-defined]
     store._workflow_tool_calls = calls  # type: ignore[attr-defined]
@@ -498,8 +789,8 @@ def _workspace_with_workflow(nodes, *, edges=None):
     return _Workspace(nodes, edges)
 
 
-def _plugin_node(node_id, handler):
-    return {
+def _plugin_node(node_id, handler, *, output_spec=None):
+    node = {
         "agent": "coordinator",
         "description": "Plugin tool node.",
         "handler": handler,
@@ -509,6 +800,18 @@ def _plugin_node(node_id, handler):
         "label": node_id,
         "output_contract": "tool result summary",
         "work": "Run a plugin tool.",
+    }
+    if output_spec is not None:
+        node["output_spec"] = output_spec
+    return node
+
+
+def _output_spec(schema, *, sensitivity="internal", persist="hash", max_serialized_bytes=262_144):
+    return {
+        "schema": schema,
+        "sensitivity": sensitivity,
+        "persist": persist,
+        "max_serialized_bytes": max_serialized_bytes,
     }
 
 

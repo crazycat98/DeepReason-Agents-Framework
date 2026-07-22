@@ -22,8 +22,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from reasoning_agent_template.workflow_node_result_checkpoints import (
+    CheckpointNodeResultError,
+    CheckpointNodeResultRecord,
+)
 
-WORKFLOW_CHECKPOINT_VERSION = 1
+WORKFLOW_CHECKPOINT_LEGACY_VERSION = 1
+WORKFLOW_CHECKPOINT_VERSION = 2
 DEFAULT_MAX_CHECKPOINT_BYTES = 1_048_576
 CHECKPOINT_DIRECTORY_NAME = ".runtime/workflow_checkpoints"
 
@@ -38,6 +43,8 @@ WORKFLOW_CHECKPOINT_PATH_INVALID = "workflow_checkpoint_path_invalid"
 WORKFLOW_CHECKPOINT_SYMLINK_ESCAPE = "workflow_checkpoint_symlink_escape"
 WORKFLOW_CHECKPOINT_TRANSITION_INVALID = "workflow_checkpoint_transition_invalid"
 WORKFLOW_CHECKPOINT_WRITE_FAILED = "workflow_checkpoint_write_failed"
+WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID = "workflow_checkpoint_node_result_invalid"
+WORKFLOW_CHECKPOINT_NODE_RESULT_DUPLICATE = "workflow_checkpoint_node_result_duplicate"
 
 _SAFE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SAFE_TEXT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -92,6 +99,30 @@ _TRUTHY_STATE_FIELDS = {
     "approval_decision",
     "execution_claim",
 }
+_WORKFLOW_CHECKPOINT_V1_FIELDS = {
+    "checkpoint_version",
+    "checkpoint_id",
+    "workflow_run_id",
+    "workspace_fingerprint",
+    "workflow_spec_hash",
+    "revision",
+    "status",
+    "created_at",
+    "updated_at",
+    "next_node_index",
+    "pending_node_id",
+    "completed_node_ids",
+    "failed_node_id",
+    "action_results",
+    "verification_notes",
+    "stage_events",
+    "pending_approval",
+    "approval_decision",
+    "execution_claim",
+    "last_error_code",
+    "last_error_message",
+}
+_WORKFLOW_CHECKPOINT_V2_FIELDS = _WORKFLOW_CHECKPOINT_V1_FIELDS | {"node_result_records"}
 
 
 class WorkflowCheckpointError(ValueError):
@@ -445,12 +476,13 @@ class WorkflowCheckpoint:
     execution_claim: ExecutionClaim | None = None
     last_error_code: str | None = None
     last_error_message: str | None = None
+    node_result_records: tuple[CheckpointNodeResultRecord, ...] = ()
 
     def __post_init__(self) -> None:
         self.validate()
 
     def validate(self) -> None:
-        _require_exact_int(self.checkpoint_version, WORKFLOW_CHECKPOINT_VERSION, "checkpoint_version")
+        _require_supported_checkpoint_version(self.checkpoint_version)
         _require_file_identifier(self.checkpoint_id, "checkpoint_id")
         _require_text_identifier(self.workflow_run_id, "workflow_run_id")
         _require_sha256(self.workspace_fingerprint, "workspace_fingerprint")
@@ -509,6 +541,7 @@ class WorkflowCheckpoint:
             _require_safe_summary_text(self.last_error_code, "last_error_code")
         if self.last_error_message is not None:
             _require_safe_summary_text(self.last_error_message, "last_error_message")
+        _validate_node_result_records(self.node_result_records, checkpoint_version=self.checkpoint_version)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -534,6 +567,8 @@ class WorkflowCheckpoint:
             "last_error_code": self.last_error_code,
             "last_error_message": self.last_error_message,
         }
+        if self.checkpoint_version == WORKFLOW_CHECKPOINT_VERSION:
+            payload["node_result_records"] = [record.to_dict() for record in self.node_result_records]
         _validate_json_safe_value(payload, field_name="checkpoint")
         return payload
 
@@ -547,42 +582,16 @@ class WorkflowCheckpoint:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "WorkflowCheckpoint":
         _require_mapping(data, "workflow checkpoint")
-        _reject_unknown_fields(
+        _reject_missing_fields(
             data,
-            {
-                "checkpoint_version",
-                "checkpoint_id",
-                "workflow_run_id",
-                "workspace_fingerprint",
-                "workflow_spec_hash",
-                "revision",
-                "status",
-                "created_at",
-                "updated_at",
-                "next_node_index",
-                "pending_node_id",
-                "completed_node_ids",
-                "failed_node_id",
-                "action_results",
-                "verification_notes",
-                "stage_events",
-                "pending_approval",
-                "approval_decision",
-                "execution_claim",
-                "last_error_code",
-                "last_error_message",
-            },
+            {"checkpoint_version"},
             code=WORKFLOW_CHECKPOINT_INVALID,
             field="workflow_checkpoint",
         )
-        checkpoint_version = _required_int_field(data, "checkpoint_version")
-        if checkpoint_version != WORKFLOW_CHECKPOINT_VERSION:
-            raise WorkflowCheckpointError(
-                "unsupported workflow checkpoint version",
-                code=WORKFLOW_CHECKPOINT_VERSION_UNSUPPORTED,
-                field="checkpoint_version",
-                details={"expected": WORKFLOW_CHECKPOINT_VERSION, "value": checkpoint_version},
-            )
+        checkpoint_version = _require_supported_checkpoint_version(data["checkpoint_version"])
+        allowed_fields = _WORKFLOW_CHECKPOINT_V1_FIELDS if checkpoint_version == WORKFLOW_CHECKPOINT_LEGACY_VERSION else _WORKFLOW_CHECKPOINT_V2_FIELDS
+        _reject_unknown_fields(data, allowed_fields, code=WORKFLOW_CHECKPOINT_INVALID, field="workflow_checkpoint")
+        _reject_missing_fields(data, allowed_fields, code=WORKFLOW_CHECKPOINT_INVALID, field="workflow_checkpoint")
         return cls(
             checkpoint_version=checkpoint_version,
             checkpoint_id=_require_file_identifier_field(data, "checkpoint_id"),
@@ -605,6 +614,11 @@ class WorkflowCheckpoint:
             execution_claim=_from_optional_dict(data, "execution_claim", ExecutionClaim.from_dict),
             last_error_code=_optional_string_field(data, "last_error_code"),
             last_error_message=_optional_string_field(data, "last_error_message"),
+            node_result_records=(
+                ()
+                if checkpoint_version == WORKFLOW_CHECKPOINT_LEGACY_VERSION
+                else _require_node_result_records_field(data, "node_result_records")
+            ),
         )
 
 
@@ -1291,6 +1305,17 @@ def _reject_unknown_fields(data: dict[str, Any], allowed: set[str], *, code: str
         )
 
 
+def _reject_missing_fields(data: dict[str, Any], required: set[str], *, code: str, field: str) -> None:
+    missing = sorted(required - set(data))
+    if missing:
+        raise WorkflowCheckpointError(
+            "workflow checkpoint is missing required field(s)",
+            code=code,
+            field=field,
+            details={"missing": missing},
+        )
+
+
 def _require_mapping(value: Any, context: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise WorkflowCheckpointError(
@@ -1327,6 +1352,23 @@ def _require_exact_int(value: Any, expected: int, field_name: str) -> int:
             code=WORKFLOW_CHECKPOINT_INVALID,
             field=field_name,
             details={"expected": expected, "value": value},
+        )
+    return value
+
+
+def _require_supported_checkpoint_version(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise WorkflowCheckpointError(
+            "checkpoint_version must be an integer",
+            code=WORKFLOW_CHECKPOINT_VERSION_UNSUPPORTED,
+            field="checkpoint_version",
+        )
+    if value not in {WORKFLOW_CHECKPOINT_LEGACY_VERSION, WORKFLOW_CHECKPOINT_VERSION}:
+        raise WorkflowCheckpointError(
+            "unsupported workflow checkpoint version",
+            code=WORKFLOW_CHECKPOINT_VERSION_UNSUPPORTED,
+            field="checkpoint_version",
+            details={"supported": [WORKFLOW_CHECKPOINT_LEGACY_VERSION, WORKFLOW_CHECKPOINT_VERSION], "value": value},
         )
     return value
 
@@ -1376,6 +1418,58 @@ def _require_file_identifier(value: Any, field_name: str) -> str:
 
 def _require_text_identifier_field(data: dict[str, Any], field_name: str) -> str:
     return _require_text_identifier(data[field_name], field_name)
+
+
+def _require_node_result_records_field(data: dict[str, Any], field_name: str) -> tuple[CheckpointNodeResultRecord, ...]:
+    value = data[field_name]
+    if not isinstance(value, list):
+        raise WorkflowCheckpointError(
+            "node_result_records must be a list",
+            code=WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
+            field=field_name,
+        )
+    records: list[CheckpointNodeResultRecord] = []
+    for index, item in enumerate(value):
+        try:
+            records.append(CheckpointNodeResultRecord.from_dict(item))
+        except CheckpointNodeResultError as exc:
+            raise WorkflowCheckpointError(
+                "node_result_records contains an invalid record",
+                code=WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
+                field=f"{field_name}[{index}]",
+                details={"cause": exc.code},
+            ) from exc
+    return tuple(records)
+
+
+def _validate_node_result_records(records: tuple[CheckpointNodeResultRecord, ...], *, checkpoint_version: int) -> None:
+    if not isinstance(records, tuple):
+        raise WorkflowCheckpointError(
+            "node_result_records must be a tuple",
+            code=WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
+            field="node_result_records",
+        )
+    if checkpoint_version == WORKFLOW_CHECKPOINT_LEGACY_VERSION and records:
+        raise WorkflowCheckpointError(
+            "legacy checkpoints must not contain node result records",
+            code=WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
+            field="node_result_records",
+        )
+    seen: set[str] = set()
+    for index, record in enumerate(records):
+        if type(record) is not CheckpointNodeResultRecord:
+            raise WorkflowCheckpointError(
+                "node_result_records must contain checkpoint node result records",
+                code=WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID,
+                field=f"node_result_records[{index}]",
+            )
+        if record.node_id in seen:
+            raise WorkflowCheckpointError(
+                "node_result_records contains duplicate node ids",
+                code=WORKFLOW_CHECKPOINT_NODE_RESULT_DUPLICATE,
+                field="node_result_records",
+            )
+        seen.add(record.node_id)
 
 
 def _require_file_identifier_field(data: dict[str, Any], field_name: str) -> str:
@@ -1671,6 +1765,7 @@ def _from_optional_dict(data: dict[str, Any], field_name: str, parser: Any) -> A
 __all__ = [
     "CHECKPOINT_DIRECTORY_NAME",
     "DEFAULT_MAX_CHECKPOINT_BYTES",
+    "WORKFLOW_CHECKPOINT_LEGACY_VERSION",
     "WORKFLOW_CHECKPOINT_VERSION",
     "WORKFLOW_CHECKPOINT_INVALID",
     "WORKFLOW_CHECKPOINT_NOT_FOUND",
@@ -1683,6 +1778,8 @@ __all__ = [
     "WORKFLOW_CHECKPOINT_SYMLINK_ESCAPE",
     "WORKFLOW_CHECKPOINT_TRANSITION_INVALID",
     "WORKFLOW_CHECKPOINT_WRITE_FAILED",
+    "WORKFLOW_CHECKPOINT_NODE_RESULT_DUPLICATE",
+    "WORKFLOW_CHECKPOINT_NODE_RESULT_INVALID",
     "WorkflowCheckpointError",
     "PendingApprovalRecord",
     "ApprovalDecisionRecord",
