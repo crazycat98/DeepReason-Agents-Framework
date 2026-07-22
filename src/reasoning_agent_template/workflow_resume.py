@@ -3,15 +3,17 @@ from __future__ import annotations
 """Read-only validation for workflow resume approval intent.
 
 This module prepares a bound approval decision from an existing pending
-checkpoint. It does not rebuild payloads, resolve tools, execute actions,
-mutate checkpoints, or resume workflow nodes.
+checkpoint and dry-runs declared payload reconstruction for hash validation.
+It does not resolve tools, execute actions, mutate checkpoints, or resume
+workflow nodes.
 """
 
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable, Mapping
 
+from reasoning_agent_template.models import AgentState, AgentStateNodeResultError
 from reasoning_agent_template.workflow_checkpoints import (
     WORKFLOW_CHECKPOINT_CORRUPT,
     WORKFLOW_CHECKPOINT_INVALID,
@@ -24,6 +26,20 @@ from reasoning_agent_template.workflow_checkpoints import (
     WorkflowCheckpointError,
     WorkflowCheckpointStore,
     compute_workflow_spec_hash,
+)
+from reasoning_agent_template.workflow_mappings import (
+    WORKFLOW_MAPPING_LEGACY_NODE_UNSUPPORTED,
+    WORKFLOW_MAPPING_NODE_OUTPUT_MISSING,
+    WorkflowMappingResolutionError,
+    resolve_workflow_node_payload,
+)
+from reasoning_agent_template.workflow_node_result_checkpoints import (
+    CHECKPOINT_NODE_RESULT_NOT_RESTORABLE,
+    CHECKPOINT_NODE_RESULT_REFERENCE_READER_FAILED,
+    CHECKPOINT_NODE_RESULT_REFERENCE_READER_REQUIRED,
+    CheckpointNodeResultError,
+    CheckpointNodeResultRecord,
+    restore_node_result,
 )
 from reasoning_agent_template.workflow_spec import WorkflowSpec
 
@@ -38,6 +54,17 @@ WORKFLOW_RESUME_SPEC_MISMATCH = "workflow_resume_spec_mismatch"
 WORKFLOW_RESUME_NODE_MISMATCH = "workflow_resume_node_mismatch"
 WORKFLOW_RESUME_APPROVAL_INVALID = "workflow_resume_approval_invalid"
 WORKFLOW_RESUME_CONTEXT_INVALID = "workflow_resume_context_invalid"
+WORKFLOW_RESUME_LEGACY_MAPPING_UNSUPPORTED = "workflow_resume_legacy_mapping_unsupported"
+WORKFLOW_RESUME_DEPENDENCY_INVALID = "workflow_resume_dependency_invalid"
+WORKFLOW_RESUME_NODE_RESULT_INVALID = "workflow_resume_node_result_invalid"
+WORKFLOW_RESUME_NODE_RESULT_UNEXPECTED = "workflow_resume_node_result_unexpected"
+WORKFLOW_RESUME_NODE_RESULT_STATUS_INVALID = "workflow_resume_node_result_status_invalid"
+WORKFLOW_RESUME_NODE_RESULT_MISSING = "workflow_resume_node_result_missing"
+WORKFLOW_RESUME_NODE_RESULT_NOT_RESTORABLE = "workflow_resume_node_result_not_restorable"
+WORKFLOW_RESUME_NODE_RESULT_RESTORE_FAILED = "workflow_resume_node_result_restore_failed"
+WORKFLOW_RESUME_REFERENCE_READER_REQUIRED = "workflow_resume_reference_reader_required"
+WORKFLOW_RESUME_PAYLOAD_RECONSTRUCTION_FAILED = "workflow_resume_payload_reconstruction_failed"
+WORKFLOW_RESUME_PAYLOAD_HASH_MISMATCH = "workflow_resume_payload_hash_mismatch"
 
 WORKFLOW_RESUME_VALIDATION_KIND = "workflow_resume_validation"
 
@@ -153,12 +180,21 @@ class WorkflowResumeValidationResult:
     checkpoint_mutated: bool = False
     dry_run_only: bool = True
     resume_supported: bool = False
+    payload_reconstructed: bool = False
+    reconstructed_payload_hash: str | None = None
+    required_prior_node_ids: tuple[str, ...] = ()
+    pending_direct_source_node_ids: tuple[str, ...] = ()
+    restored_node_ids: tuple[str, ...] = ()
+    resume_data_complete: bool = False
 
     def __post_init__(self) -> None:
         if self.kind != WORKFLOW_RESUME_VALIDATION_KIND:
             raise WorkflowResumeError("resume validation result kind is invalid", code=WORKFLOW_RESUME_CONTEXT_INVALID)
         if self.action_permitted or self.checkpoint_mutated or not self.dry_run_only or self.resume_supported:
             raise WorkflowResumeError("resume validation result overstates execution capability", code=WORKFLOW_RESUME_CONTEXT_INVALID)
+        object.__setattr__(self, "required_prior_node_ids", tuple(self.required_prior_node_ids))
+        object.__setattr__(self, "pending_direct_source_node_ids", tuple(self.pending_direct_source_node_ids))
+        object.__setattr__(self, "restored_node_ids", tuple(self.restored_node_ids))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -182,6 +218,12 @@ class WorkflowResumeValidationResult:
             "checkpoint_mutated": self.checkpoint_mutated,
             "dry_run_only": self.dry_run_only,
             "resume_supported": self.resume_supported,
+            "payload_reconstructed": self.payload_reconstructed,
+            "reconstructed_payload_hash": self.reconstructed_payload_hash,
+            "required_prior_node_ids": list(self.required_prior_node_ids),
+            "pending_direct_source_node_ids": list(self.pending_direct_source_node_ids),
+            "restored_node_ids": list(self.restored_node_ids),
+            "resume_data_complete": self.resume_data_complete,
         }
 
 
@@ -190,6 +232,8 @@ def validate_workflow_resume_request(
     *,
     checkpoint_store: WorkflowCheckpointStore,
     workflow_spec: WorkflowSpec,
+    workflow_input: Any = None,
+    checkpoint_node_result_reference_reader: Callable[[str, Mapping[str, Any]], Any] | None = None,
 ) -> WorkflowResumeValidationResult:
     if not isinstance(request, WorkflowResumeRequest):
         raise WorkflowResumeError("resume request is invalid", code=WORKFLOW_RESUME_REQUEST_INVALID)
@@ -219,6 +263,11 @@ def validate_workflow_resume_request(
     pending_node = nodes[checkpoint.next_node_index]
     if pending_node.id != checkpoint.pending_node_id:
         raise WorkflowResumeError("checkpoint pending node does not match workflow spec", code=WORKFLOW_RESUME_NODE_MISMATCH)
+    if pending_node.input_bindings is None:
+        raise WorkflowResumeError(
+            _resume_message(WORKFLOW_RESUME_LEGACY_MAPPING_UNSUPPORTED),
+            code=WORKFLOW_RESUME_LEGACY_MAPPING_UNSUPPORTED,
+        )
 
     pending = checkpoint.pending_approval
     _validate_pending_binding(checkpoint, pending)
@@ -243,6 +292,29 @@ def validate_workflow_resume_request(
     except WorkflowCheckpointError as exc:
         raise WorkflowResumeError(_resume_message(WORKFLOW_RESUME_APPROVAL_INVALID), code=WORKFLOW_RESUME_APPROVAL_INVALID) from exc
 
+    required_prior_node_ids, pending_direct_source_node_ids = _dependency_closure_for_resume(
+        workflow_spec,
+        pending_index=checkpoint.next_node_index,
+    )
+    restored_node_outputs, restored_node_ids = _restore_required_prior_node_results(
+        checkpoint,
+        nodes=nodes,
+        pending_index=checkpoint.next_node_index,
+        required_prior_node_ids=required_prior_node_ids,
+        reference_reader=checkpoint_node_result_reference_reader,
+    )
+    resolution = _reconstruct_pending_payload(
+        workflow_spec,
+        pending.node_id,
+        workflow_input=workflow_input,
+        restored_node_outputs=restored_node_outputs,
+    )
+    if resolution.payload_hash != pending.payload_hash:
+        raise WorkflowResumeError(
+            _resume_message(WORKFLOW_RESUME_PAYLOAD_HASH_MISMATCH),
+            code=WORKFLOW_RESUME_PAYLOAD_HASH_MISMATCH,
+        )
+
     return WorkflowResumeValidationResult(
         kind=WORKFLOW_RESUME_VALIDATION_KIND,
         status=_result_status_for_intent(request.status),
@@ -260,7 +332,185 @@ def validate_workflow_resume_request(
         schema_hash=pending.schema_hash,
         approval_decision=decision,
         next_validation_stage=_next_stage_for_intent(request.status),
+        payload_reconstructed=True,
+        reconstructed_payload_hash=resolution.payload_hash,
+        required_prior_node_ids=required_prior_node_ids,
+        pending_direct_source_node_ids=pending_direct_source_node_ids,
+        restored_node_ids=restored_node_ids,
+        resume_data_complete=True,
     )
+
+
+def _dependency_closure_for_resume(workflow_spec: WorkflowSpec, *, pending_index: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    nodes = workflow_spec.execution_nodes()
+    node_indexes = _node_indexes(nodes)
+    required_prior_node_ids: list[str] = []
+    pending_direct_source_node_ids: list[str] = []
+    for current_index, node in enumerate(nodes[pending_index:], start=pending_index):
+        bindings = tuple(node.input_bindings or ())
+        for binding in bindings:
+            source = binding.source
+            if source.kind != "node_output":
+                continue
+            source_id = source.node_id
+            source_index = node_indexes.get(source_id or "")
+            if source_id is None or source_index is None:
+                raise WorkflowResumeError(
+                    _resume_message(WORKFLOW_RESUME_DEPENDENCY_INVALID),
+                    code=WORKFLOW_RESUME_DEPENDENCY_INVALID,
+                )
+            if source_index >= current_index:
+                raise WorkflowResumeError(
+                    _resume_message(WORKFLOW_RESUME_DEPENDENCY_INVALID),
+                    code=WORKFLOW_RESUME_DEPENDENCY_INVALID,
+                )
+            if source_index < pending_index:
+                _append_unique(required_prior_node_ids, source_id)
+                if current_index == pending_index:
+                    _append_unique(pending_direct_source_node_ids, source_id)
+    return tuple(required_prior_node_ids), tuple(pending_direct_source_node_ids)
+
+
+def _node_indexes(nodes: list[Any]) -> dict[str, int]:
+    indexes: dict[str, int] = {}
+    for index, node in enumerate(nodes):
+        if node.id in indexes:
+            raise WorkflowResumeError(
+                _resume_message(WORKFLOW_RESUME_DEPENDENCY_INVALID),
+                code=WORKFLOW_RESUME_DEPENDENCY_INVALID,
+            )
+        indexes[node.id] = index
+    return indexes
+
+
+def _append_unique(values: list[str], value: str) -> None:
+    if value not in values:
+        values.append(value)
+
+
+def _restore_required_prior_node_results(
+    checkpoint: WorkflowCheckpoint,
+    *,
+    nodes: list[Any],
+    pending_index: int,
+    required_prior_node_ids: tuple[str, ...],
+    reference_reader: Callable[[str, Mapping[str, Any]], Any] | None,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    record_by_node_id = _checkpoint_records_by_node_id(checkpoint, nodes=nodes, pending_index=pending_index)
+    state = AgentState(user_goal="")
+    for node_id in required_prior_node_ids:
+        record = record_by_node_id.get(node_id)
+        if record is None:
+            raise WorkflowResumeError(
+                _resume_message(WORKFLOW_RESUME_NODE_RESULT_MISSING),
+                code=WORKFLOW_RESUME_NODE_RESULT_MISSING,
+            )
+        result = _restore_checkpoint_node_result(record, reference_reader=reference_reader)
+        if result.node_id != node_id or result.status != "completed":
+            raise WorkflowResumeError(
+                _resume_message(WORKFLOW_RESUME_NODE_RESULT_INVALID),
+                code=WORKFLOW_RESUME_NODE_RESULT_INVALID,
+            )
+        try:
+            state.record_node_result(result)
+        except AgentStateNodeResultError as exc:
+            raise WorkflowResumeError(
+                _resume_message(WORKFLOW_RESUME_NODE_RESULT_INVALID),
+                code=WORKFLOW_RESUME_NODE_RESULT_INVALID,
+            ) from exc
+    return state.completed_node_outputs(), tuple(required_prior_node_ids)
+
+
+def _checkpoint_records_by_node_id(
+    checkpoint: WorkflowCheckpoint,
+    *,
+    nodes: list[Any],
+    pending_index: int,
+) -> dict[str, CheckpointNodeResultRecord]:
+    completed_ids = set(checkpoint.completed_node_ids)
+    node_indexes = _node_indexes(nodes)
+    record_by_node_id: dict[str, CheckpointNodeResultRecord] = {}
+    for record in checkpoint.node_result_records:
+        if type(record) is not CheckpointNodeResultRecord:
+            raise WorkflowResumeError(
+                _resume_message(WORKFLOW_RESUME_NODE_RESULT_INVALID),
+                code=WORKFLOW_RESUME_NODE_RESULT_INVALID,
+            )
+        if record.node_id in record_by_node_id:
+            raise WorkflowResumeError(
+                _resume_message(WORKFLOW_RESUME_NODE_RESULT_INVALID),
+                code=WORKFLOW_RESUME_NODE_RESULT_INVALID,
+            )
+        if record.node_id == checkpoint.pending_node_id:
+            raise WorkflowResumeError(
+                _resume_message(WORKFLOW_RESUME_NODE_RESULT_UNEXPECTED),
+                code=WORKFLOW_RESUME_NODE_RESULT_UNEXPECTED,
+            )
+        if record.node_id not in completed_ids or record.node_id not in node_indexes:
+            raise WorkflowResumeError(
+                _resume_message(WORKFLOW_RESUME_NODE_RESULT_UNEXPECTED),
+                code=WORKFLOW_RESUME_NODE_RESULT_UNEXPECTED,
+            )
+        if node_indexes[record.node_id] >= pending_index:
+            raise WorkflowResumeError(
+                _resume_message(WORKFLOW_RESUME_NODE_RESULT_UNEXPECTED),
+                code=WORKFLOW_RESUME_NODE_RESULT_UNEXPECTED,
+            )
+        if record.status != "completed":
+            raise WorkflowResumeError(
+                _resume_message(WORKFLOW_RESUME_NODE_RESULT_STATUS_INVALID),
+                code=WORKFLOW_RESUME_NODE_RESULT_STATUS_INVALID,
+            )
+        record_by_node_id[record.node_id] = record
+    return record_by_node_id
+
+
+def _restore_checkpoint_node_result(
+    record: CheckpointNodeResultRecord,
+    *,
+    reference_reader: Callable[[str, Mapping[str, Any]], Any] | None,
+) -> Any:
+    try:
+        if record.storage_kind == "reference":
+            return restore_node_result(record, reference_reader=reference_reader)
+        return restore_node_result(record)
+    except CheckpointNodeResultError as exc:
+        code = _map_node_result_restore_error_code(exc.code)
+        raise WorkflowResumeError(_resume_message(code), code=code) from exc
+
+
+def _map_node_result_restore_error_code(code: str) -> str:
+    if code == CHECKPOINT_NODE_RESULT_REFERENCE_READER_REQUIRED:
+        return WORKFLOW_RESUME_REFERENCE_READER_REQUIRED
+    if code == CHECKPOINT_NODE_RESULT_NOT_RESTORABLE:
+        return WORKFLOW_RESUME_NODE_RESULT_NOT_RESTORABLE
+    if code == CHECKPOINT_NODE_RESULT_REFERENCE_READER_FAILED:
+        return WORKFLOW_RESUME_NODE_RESULT_RESTORE_FAILED
+    return WORKFLOW_RESUME_NODE_RESULT_RESTORE_FAILED
+
+
+def _reconstruct_pending_payload(
+    workflow_spec: WorkflowSpec,
+    pending_node_id: str,
+    *,
+    workflow_input: Any,
+    restored_node_outputs: dict[str, Any],
+) -> Any:
+    try:
+        return resolve_workflow_node_payload(
+            workflow_spec,
+            pending_node_id,
+            workflow_input=workflow_input,
+            node_outputs=restored_node_outputs,
+        )
+    except WorkflowMappingResolutionError as exc:
+        if exc.code == WORKFLOW_MAPPING_LEGACY_NODE_UNSUPPORTED:
+            code = WORKFLOW_RESUME_LEGACY_MAPPING_UNSUPPORTED
+        elif exc.code == WORKFLOW_MAPPING_NODE_OUTPUT_MISSING:
+            code = WORKFLOW_RESUME_NODE_RESULT_MISSING
+        else:
+            code = WORKFLOW_RESUME_PAYLOAD_RECONSTRUCTION_FAILED
+        raise WorkflowResumeError(_resume_message(code), code=code) from exc
 
 
 def _load_checkpoint(checkpoint_store: WorkflowCheckpointStore, checkpoint_id: str) -> WorkflowCheckpoint:
@@ -329,6 +579,17 @@ def _resume_message(code: str) -> str:
         WORKFLOW_RESUME_NODE_MISMATCH: "resume pending node mismatch",
         WORKFLOW_RESUME_APPROVAL_INVALID: "resume approval intent is invalid",
         WORKFLOW_RESUME_CONTEXT_INVALID: "resume context is invalid",
+        WORKFLOW_RESUME_LEGACY_MAPPING_UNSUPPORTED: "resume pending payload uses unsupported legacy mapping",
+        WORKFLOW_RESUME_DEPENDENCY_INVALID: "resume dependency graph is invalid",
+        WORKFLOW_RESUME_NODE_RESULT_INVALID: "resume node result record is invalid",
+        WORKFLOW_RESUME_NODE_RESULT_UNEXPECTED: "resume node result record is unexpected",
+        WORKFLOW_RESUME_NODE_RESULT_STATUS_INVALID: "resume node result status is invalid",
+        WORKFLOW_RESUME_NODE_RESULT_MISSING: "resume node result is missing",
+        WORKFLOW_RESUME_NODE_RESULT_NOT_RESTORABLE: "resume node result is not restorable",
+        WORKFLOW_RESUME_NODE_RESULT_RESTORE_FAILED: "resume node result restore failed",
+        WORKFLOW_RESUME_REFERENCE_READER_REQUIRED: "resume reference reader is required",
+        WORKFLOW_RESUME_PAYLOAD_RECONSTRUCTION_FAILED: "resume payload reconstruction failed",
+        WORKFLOW_RESUME_PAYLOAD_HASH_MISMATCH: "resume payload hash mismatch",
     }
     return messages.get(code, messages[WORKFLOW_RESUME_CONTEXT_INVALID])
 
@@ -396,6 +657,17 @@ __all__ = [
     "WORKFLOW_RESUME_NODE_MISMATCH",
     "WORKFLOW_RESUME_APPROVAL_INVALID",
     "WORKFLOW_RESUME_CONTEXT_INVALID",
+    "WORKFLOW_RESUME_LEGACY_MAPPING_UNSUPPORTED",
+    "WORKFLOW_RESUME_DEPENDENCY_INVALID",
+    "WORKFLOW_RESUME_NODE_RESULT_INVALID",
+    "WORKFLOW_RESUME_NODE_RESULT_UNEXPECTED",
+    "WORKFLOW_RESUME_NODE_RESULT_STATUS_INVALID",
+    "WORKFLOW_RESUME_NODE_RESULT_MISSING",
+    "WORKFLOW_RESUME_NODE_RESULT_NOT_RESTORABLE",
+    "WORKFLOW_RESUME_NODE_RESULT_RESTORE_FAILED",
+    "WORKFLOW_RESUME_REFERENCE_READER_REQUIRED",
+    "WORKFLOW_RESUME_PAYLOAD_RECONSTRUCTION_FAILED",
+    "WORKFLOW_RESUME_PAYLOAD_HASH_MISMATCH",
     "WORKFLOW_RESUME_VALIDATION_KIND",
     "WorkflowResumeError",
     "WorkflowResumeRequest",
