@@ -230,10 +230,37 @@ class TemplateCoordinator:
     ) -> WorkflowResult:
         state = AgentState(user_goal=user_goal)
         workflow_run_id = f"workflow_run_{uuid.uuid4().hex}"
-        completed_node_ids: list[str] = []
         if routing_decision:
             state.routing_decision = dict(routing_decision)
-        for node_index, node in enumerate(self.workflow_spec.execution_nodes()):
+        result, _completed_node_ids, _stopped = self._run_from_index(
+            state=state,
+            start_node_index=0,
+            workflow_run_id=workflow_run_id,
+            completed_node_ids=[],
+            workflow_input=workflow_input,
+            approval_resolver=self.plugin_tool_approval_resolver,
+            checkpoint_persistence_enabled=True,
+        )
+        return result
+
+    def _run_from_index(
+        self,
+        *,
+        state: AgentState,
+        start_node_index: int,
+        workflow_run_id: str,
+        completed_node_ids: list[str],
+        workflow_input: Any,
+        approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        checkpoint_persistence_enabled: bool = True,
+        first_node_approval_request_id: str | None = None,
+    ) -> tuple[WorkflowResult, tuple[str, ...], bool]:
+        nodes = self.workflow_spec.execution_nodes()
+        if start_node_index < 0 or start_node_index > len(nodes):
+            raise ValueError("start_node_index is outside the workflow")
+        completed = list(completed_node_ids)
+        stopped = False
+        for node_index, node in enumerate(nodes[start_node_index:], start=start_node_index):
             stage = node.id
             started = perf_counter()
             state.current_stage = stage
@@ -254,7 +281,10 @@ class TemplateCoordinator:
                 workflow_input=workflow_input,
                 workflow_run_id=workflow_run_id,
                 node_index=node_index,
-                completed_node_ids=list(completed_node_ids),
+                completed_node_ids=list(completed),
+                approval_resolver=approval_resolver,
+                checkpoint_persistence_enabled=checkpoint_persistence_enabled,
+                approval_request_id_override=first_node_approval_request_id if node_index == start_node_index else None,
             )
             state.stage_events.append(
                 {
@@ -268,16 +298,18 @@ class TemplateCoordinator:
             )
             self._emit_progress(state, state.stage_events[-1])
             if should_continue:
-                completed_node_ids.append(node.id)
+                completed.append(node.id)
             if not should_continue:
+                stopped = True
                 break
-        return WorkflowResult(
+        result = WorkflowResult(
             answer=state.answer,
             state=state,
             stage_trace=list(state.stage_trace),
             evidence=list(state.evidence),
             gate_decisions=list(state.gate_decisions),
         )
+        return result, tuple(completed), stopped
 
     def _emit_progress(self, state: AgentState, event: dict[str, Any]) -> None:
         if self.event_callback is not None:
@@ -292,6 +324,9 @@ class TemplateCoordinator:
         workflow_run_id: str,
         node_index: int,
         completed_node_ids: list[str],
+        approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        checkpoint_persistence_enabled: bool = True,
+        approval_request_id_override: str | None = None,
     ) -> bool:
         if node.handler_kind == "plugin_tool":
             return self._plugin_tool_node(
@@ -301,6 +336,9 @@ class TemplateCoordinator:
                 workflow_run_id=workflow_run_id,
                 node_index=node_index,
                 completed_node_ids=completed_node_ids,
+                approval_resolver=approval_resolver,
+                checkpoint_persistence_enabled=checkpoint_persistence_enabled,
+                approval_request_id_override=approval_request_id_override,
             )
         handler = getattr(self, f"_{node.handler}", None)
         if handler is None:
@@ -317,6 +355,9 @@ class TemplateCoordinator:
         workflow_run_id: str,
         node_index: int,
         completed_node_ids: list[str],
+        approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        checkpoint_persistence_enabled: bool = True,
+        approval_request_id_override: str | None = None,
     ) -> bool:
         state.action_results.append(f"plugin_tool node {node.id} requested handler {node.handler}")
         tool_name = str(node.handler or "").strip()
@@ -529,7 +570,7 @@ class TemplateCoordinator:
                 tool_name=tool_name,
                 approval_action=getattr(tool, "approval_action", None),
             )
-            request_id = f"plugin_tool_approval_{uuid.uuid4().hex}"
+            request_id = approval_request_id_override or f"plugin_tool_approval_{uuid.uuid4().hex}"
             approval_request = _build_plugin_tool_approval_request(
                 node,
                 tool_name=tool_name,
@@ -541,7 +582,7 @@ class TemplateCoordinator:
                 schema_hash=schema_hash,
                 payload=payload_copy,
             )
-            if self.workflow_checkpoint_store is not None:
+            if self.workflow_checkpoint_store is not None and checkpoint_persistence_enabled:
                 return self._plugin_tool_pending_checkpoint_path(
                     node,
                     state,
@@ -554,9 +595,10 @@ class TemplateCoordinator:
                     workflow_run_id=workflow_run_id,
                     completed_node_ids=completed_node_ids,
                     node_index=node_index,
+                    approval_resolver=approval_resolver,
                 )
             self._record_plugin_tool_approval_request(node, state, request=approval_request)
-            if self.plugin_tool_approval_resolver is None:
+            if approval_resolver is None:
                 self._record_plugin_tool_interrupted(
                     node,
                     state,
@@ -566,13 +608,14 @@ class TemplateCoordinator:
                 )
                 return False
             try:
-                raw_decision = self.plugin_tool_approval_resolver(deepcopy(approval_request))
+                raw_decision = approval_resolver(deepcopy(approval_request))
             except Exception as exc:
+                resolver_code = _error_code(exc)
                 self._record_plugin_tool_failure(
                     node,
                     state,
                     tool_name=tool_name,
-                    code=PLUGIN_TOOL_APPROVAL_RESOLVER_FAILED,
+                    code=resolver_code if resolver_code.startswith("workflow_resume_") else PLUGIN_TOOL_APPROVAL_RESOLVER_FAILED,
                     message=f"approval resolver failed: {_safe_error_message(exc)}",
                     risk_level=risk_level,
                     stage="approval",
@@ -688,6 +731,8 @@ class TemplateCoordinator:
                 approval_request_id=approval_request_id,
                 approval_decision=approval_decision,
                 decided_by=decided_by,
+                action_executed=True,
+                output_accepted=False,
             )
             return False
         output_spec = node.output_spec
@@ -815,8 +860,9 @@ class TemplateCoordinator:
         workflow_run_id: str,
         completed_node_ids: list[str],
         node_index: int,
+        approval_resolver: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> bool:
-        if self.plugin_tool_approval_resolver is None:
+        if approval_resolver is None:
             return self._persist_pending_plugin_tool_checkpoint(
                 node,
                 state,
@@ -829,13 +875,14 @@ class TemplateCoordinator:
                 node_index=node_index,
             )
         try:
-            raw_decision = self.plugin_tool_approval_resolver(deepcopy(approval_request))
+            raw_decision = approval_resolver(deepcopy(approval_request))
         except Exception as exc:
+            resolver_code = _error_code(exc)
             self._record_plugin_tool_failure(
                 node,
                 state,
                 tool_name=tool_name,
-                code=PLUGIN_TOOL_APPROVAL_RESOLVER_FAILED,
+                code=resolver_code if resolver_code.startswith("workflow_resume_") else PLUGIN_TOOL_APPROVAL_RESOLVER_FAILED,
                 message=f"approval resolver failed: {_safe_error_message(exc)}",
                 risk_level=risk_level,
                 stage="approval",

@@ -932,6 +932,7 @@ def validate_checkpoint_transition(previous_status: str, next_status: str) -> No
         ("running", "failed"),
         ("running", "cancelled"),
         ("pending_approval", "approved"),
+        ("pending_approval", "executing_tool"),
         ("pending_approval", "denied"),
         ("pending_approval", "cancelled"),
         ("approved", "executing_tool"),
@@ -990,6 +991,8 @@ def _validate_checkpoint_state(checkpoint: WorkflowCheckpoint) -> None:
                 code=WORKFLOW_CHECKPOINT_INVALID,
                 field="approval_decision",
             )
+        if checkpoint.pending_approval is not None and checkpoint.approval_decision.status != "pending":
+            _validate_decision_matches_pending(checkpoint.approval_decision, checkpoint.pending_approval)
     if checkpoint.execution_claim is not None:
         if checkpoint.execution_claim.checkpoint_id != checkpoint.checkpoint_id:
             raise WorkflowCheckpointError(
@@ -1000,6 +1003,12 @@ def _validate_checkpoint_state(checkpoint: WorkflowCheckpoint) -> None:
         if checkpoint.pending_node_id is not None and checkpoint.execution_claim.node_id != checkpoint.pending_node_id:
             raise WorkflowCheckpointError(
                 "execution claim node_id mismatch",
+                code=WORKFLOW_CHECKPOINT_INVALID,
+                field="execution_claim",
+            )
+        if checkpoint.approval_decision is not None and checkpoint.execution_claim.claim_revision != checkpoint.approval_decision.checkpoint_revision:
+            raise WorkflowCheckpointError(
+                "execution claim revision must match approval decision revision",
                 code=WORKFLOW_CHECKPOINT_INVALID,
                 field="execution_claim",
             )
@@ -1143,6 +1152,12 @@ def _validate_checkpoint_state(checkpoint: WorkflowCheckpoint) -> None:
                 code=WORKFLOW_CHECKPOINT_INVALID,
                 field="approval_decision",
             )
+        if checkpoint.pending_approval is None:
+            raise WorkflowCheckpointError(
+                "executing checkpoints require the original pending approval binding",
+                code=WORKFLOW_CHECKPOINT_INVALID,
+                field="pending_approval",
+            )
     elif status == "completed":
         if checkpoint.pending_approval is not None:
             raise WorkflowCheckpointError(
@@ -1182,6 +1197,25 @@ def _validate_checkpoint_state(checkpoint: WorkflowCheckpoint) -> None:
             code=WORKFLOW_CHECKPOINT_INVALID,
             field="status",
         )
+
+
+def _validate_decision_matches_pending(decision: ApprovalDecisionRecord, pending: PendingApprovalRecord) -> None:
+    if decision.request_id != pending.request_id:
+        raise WorkflowCheckpointError("approval decision request_id mismatch", code=WORKFLOW_CHECKPOINT_INVALID, field="approval_decision")
+    if decision.workflow_run_id != pending.workflow_run_id:
+        raise WorkflowCheckpointError("approval decision workflow_run_id mismatch", code=WORKFLOW_CHECKPOINT_INVALID, field="approval_decision")
+    if decision.node_id != pending.node_id:
+        raise WorkflowCheckpointError("approval decision node_id mismatch", code=WORKFLOW_CHECKPOINT_INVALID, field="approval_decision")
+    if decision.tool_name != pending.tool_name:
+        raise WorkflowCheckpointError("approval decision tool_name mismatch", code=WORKFLOW_CHECKPOINT_INVALID, field="approval_decision")
+    if decision.risk_level != pending.risk_level:
+        raise WorkflowCheckpointError("approval decision risk_level mismatch", code=WORKFLOW_CHECKPOINT_INVALID, field="approval_decision")
+    if decision.approval_action != pending.approval_action:
+        raise WorkflowCheckpointError("approval decision approval_action mismatch", code=WORKFLOW_CHECKPOINT_INVALID, field="approval_decision")
+    if decision.payload_hash != pending.payload_hash:
+        raise WorkflowCheckpointError("approval decision payload_hash mismatch", code=WORKFLOW_CHECKPOINT_INVALID, field="approval_decision")
+    if decision.schema_hash != pending.schema_hash:
+        raise WorkflowCheckpointError("approval decision schema_hash mismatch", code=WORKFLOW_CHECKPOINT_INVALID, field="approval_decision")
 
 
 def _validate_payload_summary(summary: dict[str, Any]) -> None:

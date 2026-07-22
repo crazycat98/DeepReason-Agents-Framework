@@ -276,6 +276,70 @@ class WorkflowCheckpointTests(unittest.TestCase):
         with self.assertRaises(WorkflowCheckpointError):
             _checkpoint(status="executing_tool", pending_node_id="node-1", approval_decision=_decision_record("approved"))
 
+    def test_pending_to_executing_transition_is_allowed_for_atomic_claim(self):
+        validate_checkpoint_transition("pending_approval", "executing_tool")
+
+    def test_executing_status_requires_pending_approval_binding(self):
+        with self.assertRaises(WorkflowCheckpointError):
+            _checkpoint(
+                status="executing_tool",
+                pending_node_id="node-1",
+                approval_decision=_decision_record("approved"),
+                execution_claim=_claim_record("claimed"),
+            )
+
+    def test_executing_status_rejects_decision_binding_mismatch(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _checkpoint(
+                status="executing_tool",
+                pending_node_id="node-1",
+                pending_approval=_pending_record(node_id="node-1", payload_hash=ZERO_HASH),
+                approval_decision=_decision_record("approved", node_id="node-1", payload_hash=ONE_HASH),
+                execution_claim=_claim_record("claimed", node_id="node-1"),
+            )
+
+        self.assertEqual(ctx.exception.field, "approval_decision")
+
+    def test_executing_status_rejects_claim_revision_mismatch(self):
+        with self.assertRaises(WorkflowCheckpointError) as ctx:
+            _checkpoint(
+                status="executing_tool",
+                pending_node_id="node-1",
+                pending_approval=_pending_record(node_id="node-1"),
+                approval_decision=_decision_record("approved", node_id="node-1", checkpoint_revision=1),
+                execution_claim=_claim_record("claimed", node_id="node-1", claim_revision=2),
+            )
+
+        self.assertEqual(ctx.exception.field, "execution_claim")
+
+    def test_pending_to_executing_save_writes_decision_and_claim_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkflowCheckpointStore(root)
+            pending = store.create(
+                _checkpoint(
+                    workspace_root=root,
+                    status="pending_approval",
+                    pending_node_id="node-1",
+                    pending_approval=_pending_record(node_id="node-1"),
+                )
+            )
+            saved = store.save(
+                replace(
+                    pending,
+                    revision=1,
+                    status="executing_tool",
+                    approval_decision=_decision_record("approved", node_id="node-1", checkpoint_revision=1),
+                    execution_claim=_claim_record("claimed", node_id="node-1", claim_revision=1),
+                ),
+                expected_revision=1,
+            )
+
+        self.assertEqual(saved.status, "executing_tool")
+        self.assertEqual(saved.revision, 2)
+        self.assertEqual(saved.approval_decision.status, "approved")
+        self.assertEqual(saved.execution_claim.status, "claimed")
+
     def test_completed_status_rejects_active_claim(self):
         with self.assertRaises(WorkflowCheckpointError):
             _checkpoint(
@@ -379,6 +443,7 @@ class WorkflowCheckpointTests(unittest.TestCase):
             ("running", "failed"),
             ("running", "cancelled"),
             ("pending_approval", "approved"),
+            ("pending_approval", "executing_tool"),
             ("pending_approval", "denied"),
             ("pending_approval", "cancelled"),
             ("approved", "executing_tool"),
