@@ -6,7 +6,8 @@
     "hcc-research-analysis",
     "hcc-feature-completeness",
     "hcc-random-forest",
-    "hcc-shap"
+    "hcc-shap",
+    "hcc-structured-result"
   ],
   "triggers": [
     "hcc",
@@ -233,6 +234,494 @@
           "prediction": {
             "type": "object",
             "additionalProperties": true
+          }
+        }
+      }
+    },
+    {
+      "name": "hcc_build_structured_case_result",
+      "description": "Combine deterministic HCC feature completeness, Random Forest prediction, and SHAP outputs into a structured research result; does not diagnose, predict, explain, load models, write files, or call networks.",
+      "approval_action": null,
+      "risk_level": "low",
+      "target_path_argument": null,
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "feature_completeness",
+          "prediction",
+          "shap"
+        ],
+        "properties": {
+          "feature_completeness": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "complete",
+              "missing_features",
+              "received_features",
+              "required_features",
+              "safety_notice",
+              "updated_at",
+              "use_notice"
+            ],
+            "properties": {
+              "complete": {
+                "type": "boolean"
+              },
+              "missing_features": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "tumor_size_cm",
+                    "afp_ng_ml",
+                    "alt_u_l",
+                    "ast_u_l",
+                    "bilirubin_umol_l",
+                    "albumin_g_l",
+                    "platelet_10e9_l",
+                    "portal_vein_invasion",
+                    "radiomics_entropy",
+                    "radiomics_glcm_contrast"
+                  ]
+                }
+              },
+              "received_features": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "tumor_size_cm",
+                    "afp_ng_ml",
+                    "alt_u_l",
+                    "ast_u_l",
+                    "bilirubin_umol_l",
+                    "albumin_g_l",
+                    "platelet_10e9_l",
+                    "portal_vein_invasion",
+                    "radiomics_entropy",
+                    "radiomics_glcm_contrast"
+                  ]
+                }
+              },
+              "required_features": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "tumor_size_cm",
+                    "afp_ng_ml",
+                    "alt_u_l",
+                    "ast_u_l",
+                    "bilirubin_umol_l",
+                    "albumin_g_l",
+                    "platelet_10e9_l",
+                    "portal_vein_invasion",
+                    "radiomics_entropy",
+                    "radiomics_glcm_contrast"
+                  ]
+                }
+              },
+              "safety_notice": {
+                "type": "string",
+                "const": "HCC inputs and outputs in this framework are synthetic or de-identified demonstration data only."
+              },
+              "updated_at": {
+                "type": "string"
+              },
+              "use_notice": {
+                "type": "string"
+              }
+            }
+          },
+          "prediction": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "label",
+              "probability_high_grade",
+              "probability_low_or_intermediate",
+              "uncertain_probability_band",
+              "provenance",
+              "features_used",
+              "safety_notice",
+              "disclaimer"
+            ],
+            "properties": {
+              "label": {
+                "type": "string",
+                "enum": [
+                  "synthetic_high_pathology_grade",
+                  "synthetic_low_or_intermediate_grade"
+                ]
+              },
+              "probability_high_grade": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "probability_low_or_intermediate": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "uncertain_probability_band": {
+                "type": "boolean"
+              },
+              "provenance": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "source_type",
+                  "deterministic",
+                  "tool_kind",
+                  "tool_name",
+                  "tool_version",
+                  "model_name",
+                  "model_version",
+                  "generated_at",
+                  "input_hash",
+                  "artifact_id"
+                ],
+                "properties": {
+                  "source_type": {
+                    "type": "string",
+                    "const": "deterministic_tool"
+                  },
+                  "deterministic": {
+                    "type": "boolean",
+                    "const": true
+                  },
+                  "tool_kind": {
+                    "type": "string",
+                    "const": "random_forest_predictor"
+                  },
+                  "tool_name": {
+                    "type": "string"
+                  },
+                  "tool_version": {
+                    "type": "string"
+                  },
+                  "model_name": {
+                    "type": "string"
+                  },
+                  "model_version": {
+                    "type": "string"
+                  },
+                  "generated_at": {
+                    "type": "string"
+                  },
+                  "input_hash": {
+                    "type": "string"
+                  },
+                  "artifact_id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "features_used": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "tumor_size_cm",
+                    "afp_ng_ml",
+                    "alt_u_l",
+                    "ast_u_l",
+                    "bilirubin_umol_l",
+                    "albumin_g_l",
+                    "platelet_10e9_l",
+                    "portal_vein_invasion",
+                    "radiomics_entropy",
+                    "radiomics_glcm_contrast"
+                  ]
+                }
+              },
+              "safety_notice": {
+                "type": "string",
+                "const": "HCC inputs and outputs in this framework are synthetic or de-identified demonstration data only."
+              },
+              "disclaimer": {
+                "type": "string",
+                "const": "This report is for research and software validation only. It is not a clinical diagnosis, treatment recommendation, or substitute for professional medical judgment."
+              }
+            }
+          },
+          "shap": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "method",
+              "target_class",
+              "top_n",
+              "base_value",
+              "top_features",
+              "provenance",
+              "causal_candidate_features",
+              "high_trust_features",
+              "statistical_only_features",
+              "consistency_summary",
+              "caveat",
+              "safety_notice",
+              "disclaimer"
+            ],
+            "properties": {
+              "method": {
+                "type": "string",
+                "const": "shap.TreeExplainer"
+              },
+              "target_class": {
+                "type": "string",
+                "const": "synthetic_high_pathology_grade"
+              },
+              "top_n": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10
+              },
+              "base_value": {
+                "type": "number"
+              },
+              "top_features": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "feature",
+                    "value",
+                    "shap_value",
+                    "abs_shap_value",
+                    "direction",
+                    "trust_level",
+                    "consistency_note",
+                    "provenance"
+                  ],
+                  "properties": {
+                    "feature": {
+                      "type": "string",
+                      "enum": [
+                        "tumor_size_cm",
+                        "afp_ng_ml",
+                        "alt_u_l",
+                        "ast_u_l",
+                        "bilirubin_umol_l",
+                        "albumin_g_l",
+                        "platelet_10e9_l",
+                        "portal_vein_invasion",
+                        "radiomics_entropy",
+                        "radiomics_glcm_contrast"
+                      ]
+                    },
+                    "value": {
+                      "type": "number"
+                    },
+                    "shap_value": {
+                      "type": "number"
+                    },
+                    "abs_shap_value": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "direction": {
+                      "type": "string",
+                      "enum": [
+                        "pushes_toward_high_grade",
+                        "pushes_toward_low_or_intermediate"
+                      ]
+                    },
+                    "trust_level": {
+                      "type": "string",
+                      "enum": [
+                        "high_trust_causal_candidate",
+                        "statistical_association_only"
+                      ]
+                    },
+                    "consistency_note": {
+                      "type": "string"
+                    },
+                    "provenance": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "source_type",
+                            "deterministic",
+                            "tool_kind",
+                            "tool_name",
+                            "tool_version",
+                            "model_name",
+                            "model_version",
+                            "generated_at",
+                            "input_hash",
+                            "artifact_id"
+                          ],
+                          "properties": {
+                            "source_type": {
+                              "type": "string",
+                              "const": "deterministic_tool"
+                            },
+                            "deterministic": {
+                              "type": "boolean",
+                              "const": true
+                            },
+                            "tool_kind": {
+                              "type": "string",
+                              "const": "shap_explainer"
+                            },
+                            "tool_name": {
+                              "type": "string"
+                            },
+                            "tool_version": {
+                              "type": "string"
+                            },
+                            "model_name": {
+                              "type": "string"
+                            },
+                            "model_version": {
+                              "type": "string"
+                            },
+                            "generated_at": {
+                              "type": "string"
+                            },
+                            "input_hash": {
+                              "type": "string"
+                            },
+                            "artifact_id": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "provenance": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "source_type",
+                  "deterministic",
+                  "tool_kind",
+                  "tool_name",
+                  "tool_version",
+                  "model_name",
+                  "model_version",
+                  "generated_at",
+                  "input_hash",
+                  "artifact_id"
+                ],
+                "properties": {
+                  "source_type": {
+                    "type": "string",
+                    "const": "deterministic_tool"
+                  },
+                  "deterministic": {
+                    "type": "boolean",
+                    "const": true
+                  },
+                  "tool_kind": {
+                    "type": "string",
+                    "const": "shap_explainer"
+                  },
+                  "tool_name": {
+                    "type": "string"
+                  },
+                  "tool_version": {
+                    "type": "string"
+                  },
+                  "model_name": {
+                    "type": "string"
+                  },
+                  "model_version": {
+                    "type": "string"
+                  },
+                  "generated_at": {
+                    "type": "string"
+                  },
+                  "input_hash": {
+                    "type": "string"
+                  },
+                  "artifact_id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "causal_candidate_features": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "tumor_size_cm",
+                    "afp_ng_ml",
+                    "alt_u_l",
+                    "ast_u_l",
+                    "bilirubin_umol_l",
+                    "albumin_g_l",
+                    "platelet_10e9_l",
+                    "portal_vein_invasion",
+                    "radiomics_entropy",
+                    "radiomics_glcm_contrast"
+                  ]
+                }
+              },
+              "high_trust_features": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "tumor_size_cm",
+                    "afp_ng_ml",
+                    "alt_u_l",
+                    "ast_u_l",
+                    "bilirubin_umol_l",
+                    "albumin_g_l",
+                    "platelet_10e9_l",
+                    "portal_vein_invasion",
+                    "radiomics_entropy",
+                    "radiomics_glcm_contrast"
+                  ]
+                }
+              },
+              "statistical_only_features": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "tumor_size_cm",
+                    "afp_ng_ml",
+                    "alt_u_l",
+                    "ast_u_l",
+                    "bilirubin_umol_l",
+                    "albumin_g_l",
+                    "platelet_10e9_l",
+                    "portal_vein_invasion",
+                    "radiomics_entropy",
+                    "radiomics_glcm_contrast"
+                  ]
+                }
+              },
+              "consistency_summary": {
+                "type": "string"
+              },
+              "caveat": {
+                "type": "string"
+              },
+              "safety_notice": {
+                "type": "string",
+                "const": "HCC inputs and outputs in this framework are synthetic or de-identified demonstration data only."
+              },
+              "disclaimer": {
+                "type": "string",
+                "const": "This report is for research and software validation only. It is not a clinical diagnosis, treatment recommendation, or substitute for professional medical judgment."
+              }
+            }
           }
         }
       }

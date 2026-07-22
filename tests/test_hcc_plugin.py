@@ -5,19 +5,22 @@ import textwrap
 import unittest
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+PLUGINS_ROOT = ROOT / "plugins"
+HCC_PLUGIN_DIR = PLUGINS_ROOT / "hcc"
+sys.path.insert(0, str(HCC_PLUGIN_DIR))
+
 from reasoning_agent_template.hcc_contracts import HCC_FEATURE_NAMES, HccDomainError
 from reasoning_agent_template.hcc_ml_tools import (
     create_hcc_prediction_tool,
     create_hcc_shap_explanation_tool,
 )
 from reasoning_agent_template.hcc_tools import create_hcc_feature_completeness_tool
+from hcc_workflow import create_hcc_structured_case_result_tool
 from reasoning_agent_template.plugins import PluginContractError, PluginLoader
 from reasoning_agent_template.runtime import RuntimeTool
 
 
-ROOT = Path(__file__).resolve().parents[1]
-PLUGINS_ROOT = ROOT / "plugins"
-HCC_PLUGIN_DIR = PLUGINS_ROOT / "hcc"
 HCC_PLUGIN_MANIFEST = HCC_PLUGIN_DIR / "plugin.json"
 HCC_PLUGIN_MODULE = HCC_PLUGIN_DIR / "hcc_plugin.py"
 LEDGER = ROOT / "evidence" / "ledger.jsonl"
@@ -25,6 +28,7 @@ HCC_TOOL_NAMES = [
     "hcc_check_feature_completeness",
     "hcc_predict_pathological_grade",
     "hcc_explain_prediction_with_shap",
+    "hcc_build_structured_case_result",
 ]
 ML_MODULES = {"numpy", "sklearn", "joblib", "shap"}
 MODEL_PATH_KEYS = (
@@ -65,10 +69,10 @@ class HccPluginTests(unittest.TestCase):
         self.assertEqual(manifests["hcc"].entrypoint, "hcc_plugin:create_plugin")
         self.assertEqual(manifests["hcc"].load_level, "L3")
 
-    def test_hcc_plugin_declares_exactly_three_tools(self):
+    def test_hcc_plugin_declares_exactly_four_tools(self):
         manifest = PluginLoader(PLUGINS_ROOT, workspace_root=ROOT).discover()["hcc"]
 
-        self.assertEqual(len(manifest.tools), 3)
+        self.assertEqual(len(manifest.tools), 4)
 
     def test_hcc_plugin_tool_names_are_exact(self):
         manifest = PluginLoader(PLUGINS_ROOT, workspace_root=ROOT).discover()["hcc"]
@@ -93,7 +97,7 @@ class HccPluginTests(unittest.TestCase):
             manifests = loader.discover()
             proxies = loader.tool_proxies(capability='hcc')
             assert 'hcc' in manifests
-            assert len(proxies) == 3
+            assert len(proxies) == 4
             assert not any('hcc_plugin' in name for name in sys.modules)
             """
         )
@@ -142,6 +146,13 @@ class HccPluginTests(unittest.TestCase):
 
         self.assertEqual(tool.name, "hcc_explain_prediction_with_shap")
         self.assertEqual(tool.risk_level, "medium")
+
+    def test_hcc_structured_result_tool_resolves(self):
+        tool = self._loader().resolve_tool("hcc_build_structured_case_result")
+
+        self.assertEqual(tool.name, "hcc_build_structured_case_result")
+        self.assertEqual(tool.risk_level, "low")
+        self.assertIsNone(tool.approval_action)
 
     def test_hcc_feature_tool_can_execute_without_ml_dependencies(self):
         self._assert_subprocess_with_ml_blocked(
@@ -276,6 +287,7 @@ class HccPluginTests(unittest.TestCase):
             create_hcc_feature_completeness_tool(),
             create_hcc_prediction_tool(trusted_root=trusted_root, manifest_path=manifest_path),
             create_hcc_shap_explanation_tool(trusted_root=trusted_root, manifest_path=manifest_path),
+            create_hcc_structured_case_result_tool(),
         ]
         return {tool.name: tool for tool in tools}
 
