@@ -84,4 +84,3 @@ Combine synthetic case analysis with research context. The workflow may use dete
 - If a migration step changes runtime behavior unexpectedly, revert that step before continuing to the next milestone.
 - Keep the old HCC project read-only so it remains a stable comparison source.
 - Prefer disabled configuration, design docs, and explicit approval gates before executable integration.
-

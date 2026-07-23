@@ -167,4 +167,3 @@ adapters/
 ```
 
 If executable HCC code is later needed inside this repository, it should enter through thin adapters or OpenCode-native config first. Generic DeepReason runtime code should stay domain-neutral.
-

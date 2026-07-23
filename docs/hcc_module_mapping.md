@@ -1,6 +1,6 @@
 # HCC Module Mapping
 
-This mapping treats `C:\Users\lijiayin\Desktop\projects\hcc-causal-agent-prototype` as the read-only source project and `C:\Users\lijiayin\Desktop\projects\DeepReason-Agents-Framework` as the only writable target repository.
+This mapping treats `<legacy-hcc-repository>` as the read-only source project and `<deepreason-repository>` as the only writable target repository.
 
 Migration types:
 
@@ -48,4 +48,3 @@ Migration types:
 - No workflow executor is modified.
 - Existing DeepReason generic capabilities remain intact.
 - Every future executable migration step must state its owner, dependencies, evidence output, gate behavior, rollback path, and tests before implementation.
-
