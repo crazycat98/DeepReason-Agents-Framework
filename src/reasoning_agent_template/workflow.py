@@ -737,6 +737,7 @@ class TemplateCoordinator:
         approval_decision: str | None = None,
         decided_by: str | None = None,
     ) -> bool:
+        result_record = None
         try:
             output = tool.action(payload)
         except Exception as exc:
@@ -745,14 +746,16 @@ class TemplateCoordinator:
                 state,
                 tool_name=tool_name,
                 code=_error_code(exc),
-                message=f"tool action failed: {_safe_error_message(exc)}",
+                message="tool action failed",
                 risk_level=risk_level,
                 stage="action",
                 approval_request_id=approval_request_id,
                 approval_decision=approval_decision,
                 decided_by=decided_by,
                 action_executed=True,
+                output_present=False,
                 output_accepted=False,
+                node_result_recorded=False,
             )
             return False
         output_spec = node.output_spec
@@ -764,14 +767,16 @@ class TemplateCoordinator:
                 state,
                 tool_name=tool_name,
                 code=PLUGIN_TOOL_OUTPUT_NOT_JSON if output_spec is not None else "tool_result_not_json_serializable",
-                message=f"tool returned a non-JSON-serializable result: {_safe_error_message(exc)}",
+                message="tool returned a non-JSON-serializable result",
                 risk_level=risk_level,
                 stage="output_validation" if output_spec is not None else "result_serialization",
                 approval_request_id=approval_request_id,
                 approval_decision=approval_decision,
                 decided_by=decided_by,
-                action_executed=True if output_spec is not None else None,
-                output_accepted=False if output_spec is not None else None,
+                action_executed=True,
+                output_present=True,
+                output_accepted=False,
+                node_result_recorded=False,
             )
             return False if output_spec is not None else True
         if output_spec is not None:
@@ -800,34 +805,28 @@ class TemplateCoordinator:
                     approval_decision=approval_decision,
                     decided_by=decided_by,
                     action_executed=True,
+                    output_present=True,
                     output_accepted=False,
+                    node_result_recorded=False,
                 )
                 return False
-        try:
-            result = _sanitize_public_tool_result(output)
-            _safe_json_dumps(result)
-        except (TypeError, ValueError) as exc:
-            self._record_plugin_tool_failure(
-                node,
-                state,
-                tool_name=tool_name,
-                code="tool_result_not_json_serializable",
-                message=f"tool returned a non-JSON-serializable result: {_safe_error_message(exc)}",
-                risk_level=risk_level,
-                stage="result_serialization",
-                approval_request_id=approval_request_id,
-                approval_decision=approval_decision,
-                decided_by=decided_by,
-                action_executed=True if output_spec is not None else None,
-                output_accepted=False if output_spec is not None else None,
-            )
-            return False if output_spec is not None else True
+        audit = _build_plugin_tool_execution_audit(
+            node,
+            tool_name=tool_name,
+            risk_level=risk_level,
+            status="completed",
+            action_executed=True,
+            output_present=output is not None,
+            output_accepted=True,
+            node_result=result_record,
+            output_spec_present=output_spec is not None,
+        )
         self._record_plugin_tool_completed(
             node,
             state,
             tool_name=tool_name,
             risk_level=risk_level,
-            result=result,
+            audit=audit,
             approval_request_id=approval_request_id,
             approval_decision=approval_decision,
             decided_by=decided_by,
@@ -1169,19 +1168,12 @@ class TemplateCoordinator:
         *,
         tool_name: str,
         risk_level: str,
-        result: Any,
+        audit: dict[str, Any],
         approval_request_id: str | None = None,
         approval_decision: str | None = None,
         decided_by: str | None = None,
     ) -> None:
-        record = {
-            "kind": PLUGIN_TOOL_RECORD_KIND,
-            "node_id": node.id,
-            "result": result,
-            "risk_level": risk_level,
-            "status": "completed",
-            "tool_name": tool_name,
-        }
+        record = dict(audit)
         _add_approval_execution_fields(
             record,
             approval_request_id=approval_request_id,
@@ -1238,7 +1230,9 @@ class TemplateCoordinator:
         approval_decision: str | None = None,
         decided_by: str | None = None,
         action_executed: bool | None = None,
+        output_present: bool | None = None,
         output_accepted: bool | None = None,
+        node_result_recorded: bool | None = None,
     ) -> None:
         summary = _safe_error_message(message)
         safe_code = _safe_error_code(code)
@@ -1254,8 +1248,13 @@ class TemplateCoordinator:
         }
         if action_executed is not None:
             record["action_executed"] = action_executed
+        if output_present is not None:
+            record["output_present"] = output_present
         if output_accepted is not None:
             record["output_accepted"] = output_accepted
+        if node_result_recorded is not None:
+            record["node_result_recorded"] = node_result_recorded
+        record["trace_output_redacted"] = True
         _add_approval_execution_fields(
             record,
             approval_request_id=approval_request_id,
@@ -2199,6 +2198,65 @@ def _build_plugin_tool_interrupted_record(
         record["checkpoint_revision"] = checkpoint_revision
     if checkpoint_persisted is not None:
         record["checkpoint_persisted"] = checkpoint_persisted
+    return record
+
+
+def _build_plugin_tool_execution_audit(
+    node: WorkflowNodeSpec,
+    *,
+    tool_name: str,
+    risk_level: str,
+    status: str,
+    action_executed: bool,
+    output_present: bool,
+    output_accepted: bool,
+    node_result: Any | None,
+    output_spec_present: bool,
+) -> dict[str, Any]:
+    result_summary: dict[str, Any] = {
+        "action_executed": action_executed,
+        "node_result_recorded": node_result is not None,
+        "output_accepted": output_accepted,
+        "output_present": output_present,
+        "output_spec_present": output_spec_present,
+        "trace_output_redacted": True,
+        "type": "plugin_tool_output_summary",
+    }
+    if node_result is not None:
+        safe = node_result.safe_to_dict()
+        result_summary.update(
+            {
+                "output_hash": safe["output_hash"],
+                "output_schema_hash": safe["output_schema_hash"],
+                "output_size_bytes": safe["output_size_bytes"],
+                "persist": safe["persist"],
+                "sensitivity": safe["sensitivity"],
+            }
+        )
+    record: dict[str, Any] = {
+        "action_executed": action_executed,
+        "kind": PLUGIN_TOOL_RECORD_KIND,
+        "node_id": node.id,
+        "node_result_recorded": node_result is not None,
+        "output_accepted": output_accepted,
+        "output_present": output_present,
+        "output_spec_present": output_spec_present,
+        "result": result_summary,
+        "risk_level": risk_level,
+        "status": status,
+        "tool_name": tool_name,
+        "trace_output_redacted": True,
+    }
+    if node_result is not None:
+        record.update(
+            {
+                "output_hash": result_summary["output_hash"],
+                "output_schema_hash": result_summary["output_schema_hash"],
+                "output_size_bytes": result_summary["output_size_bytes"],
+                "persist": result_summary["persist"],
+                "sensitivity": result_summary["sensitivity"],
+            }
+        )
     return record
 
 

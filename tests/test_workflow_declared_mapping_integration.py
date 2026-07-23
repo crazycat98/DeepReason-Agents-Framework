@@ -217,6 +217,26 @@ class WorkflowDeclaredMappingIntegrationTests(unittest.TestCase):
 
         self.assertIn("declared", result.state.node_results)
         self.assertEqual(only_execution(result)["approval_decision"], "approved")
+        self.assertNotIn("ok", json.dumps(result.state.action_results, ensure_ascii=False))
+
+    def test_medium_risk_approved_action_results_are_safe_summary(self):
+        sentinel = "PLUGIN_RAW_OUTPUT_SENTINEL_DO_NOT_PERSIST"
+        with workspace_with_workflow([plugin_node("declared", "demo_tool", input_bindings=[], output_spec=output_spec({"type": "object"}, sensitivity="sensitive", persist="reference"))], input_spec=None) as root:
+            result = coordinator(
+                root,
+                tool_resolver=lambda name: tool(name, risk_level="medium", action=lambda _payload: {"secret": sentinel}),
+                plugin_tool_approval_resolver=lambda request: decision(request, "approved"),
+            ).run("hello")
+
+        record = only_execution(result)
+        audit = json.dumps(result.state.action_results, ensure_ascii=False)
+        events = json.dumps(result.state.stage_events, ensure_ascii=False)
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["sensitivity"], "sensitive")
+        self.assertEqual(record["persist"], "reference")
+        self.assertIn("output_hash", record)
+        self.assertNotIn(sentinel, audit)
+        self.assertNotIn(sentinel, events)
 
     def test_medium_risk_denied_does_not_execute_or_record_node_result(self):
         calls = []
@@ -265,6 +285,22 @@ class WorkflowDeclaredMappingIntegrationTests(unittest.TestCase):
 
         self.assertEqual(result.state.node_results, {})
         self.assertEqual(only_execution(result)["status"], "completed")
+        self.assertIs(only_execution(result)["output_spec_present"], False)
+
+    def test_output_spec_absent_does_not_persist_raw_return(self):
+        sentinel = "PLUGIN_RAW_OUTPUT_SENTINEL_DO_NOT_PERSIST"
+        with workspace_with_workflow([plugin_node("legacy", "demo_tool")]) as root:
+            result = coordinator(
+                root,
+                tool_resolver=lambda name: tool(name, action=lambda _payload: {"raw": sentinel}),
+                plugin_tool_payload_builder=lambda _n, _s: {},
+            ).run("hello")
+
+        record = only_execution(result)
+        audit = json.dumps(result.state.action_results, ensure_ascii=False)
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["result"]["type"], "plugin_tool_output_summary")
+        self.assertNotIn(sentinel, audit)
 
     def test_output_schema_mismatch_rejects_after_action(self):
         calls = []
@@ -379,8 +415,25 @@ class WorkflowDeclaredMappingIntegrationTests(unittest.TestCase):
         audit = json.dumps(result.state.action_results, ensure_ascii=False)
         self.assertNotIn("0.91", audit)
         self.assertNotIn('"secret"', audit)
-        self.assertIn("[REDACTED]", audit)
+        self.assertNotIn('"prediction"', audit)
+        self.assertNotIn('"features"', audit)
         self.assertEqual(result.state.get_node_result("declared").output["prediction"], 0.91)
+
+    def test_expose_in_trace_true_does_not_persist_raw_output(self):
+        sentinel = "PLUGIN_RAW_OUTPUT_SENTINEL_DO_NOT_PERSIST"
+        with workspace_with_workflow([plugin_node("declared", "demo_tool", input_bindings=[], output_spec=output_spec({"type": "object"}, sensitivity="public", persist="inline", expose_in_trace=True))], input_spec=None) as root:
+            result = coordinator(
+                root,
+                tool_resolver=lambda name: tool(name, action=lambda _payload: {"public": sentinel}),
+            ).run("hello")
+
+        record = only_execution(result)
+        audit = json.dumps(result.state.action_results, ensure_ascii=False)
+        events = json.dumps(result.state.stage_events, ensure_ascii=False)
+        self.assertEqual(record["status"], "completed")
+        self.assertIs(record["trace_output_redacted"], True)
+        self.assertNotIn(sentinel, audit)
+        self.assertNotIn(sentinel, events)
 
     def test_checkpoint_resume_semantics_remain_pending_only(self):
         with workspace_with_workflow([plugin_node("declared", "demo_tool", input_bindings=[], output_spec=output_spec({"type": "object"}))], input_spec=None) as root:
@@ -484,11 +537,12 @@ def node_output_binding(target, node_id, path):
     return {"target": target, "source": {"kind": "node_output", "node_id": node_id, "path": path}}
 
 
-def output_spec(schema, *, sensitivity="internal", persist="hash", max_serialized_bytes=262144):
+def output_spec(schema, *, sensitivity="internal", persist="hash", expose_in_trace=False, max_serialized_bytes=262144):
     return {
         "schema": schema,
         "sensitivity": sensitivity,
         "persist": persist,
+        "expose_in_trace": expose_in_trace,
         "max_serialized_bytes": max_serialized_bytes,
     }
 

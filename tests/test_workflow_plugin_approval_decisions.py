@@ -301,7 +301,12 @@ class WorkflowPluginApprovalDecisionTests(unittest.TestCase):
 
         record = _only_execution(result)
         self.assertEqual(record["status"], "completed")
-        self.assertEqual(record["result"]["input_echo"], "[REDACTED]")
+        self.assertEqual(record["result"]["type"], "plugin_tool_output_summary")
+        self.assertIs(record["result"]["trace_output_redacted"], True)
+        audit = json.dumps(result.state.action_results, ensure_ascii=False)
+        self.assertNotIn("input_echo", audit)
+        self.assertNotIn("secret", audit)
+        self.assertNotIn('"ok"', audit)
         self.assertEqual(record["approval_decision"], "approved")
 
     def test_approved_action_failure_uses_existing_failure_semantics(self):

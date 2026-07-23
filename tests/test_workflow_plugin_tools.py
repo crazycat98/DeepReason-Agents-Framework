@@ -243,7 +243,13 @@ class WorkflowPluginToolTests(unittest.TestCase):
         self.assertEqual(record["tool_name"], "demo_tool")
         self.assertEqual(record["risk_level"], "low")
         self.assertEqual(record["status"], "completed")
-        self.assertEqual(record["result"], {"ok": True})
+        self.assertIs(record["action_executed"], True)
+        self.assertIs(record["output_present"], True)
+        self.assertIs(record["output_accepted"], True)
+        self.assertIs(record["node_result_recorded"], False)
+        self.assertIs(record["trace_output_redacted"], True)
+        self.assertEqual(record["result"]["type"], "plugin_tool_output_summary")
+        self.assertIs(record["result"]["trace_output_redacted"], True)
 
     def test_failed_record_is_valid_json_envelope(self):
         result = _run_tool(action=lambda _payload: _raise(ValueError("bad input")))
@@ -305,31 +311,36 @@ class WorkflowPluginToolTests(unittest.TestCase):
         result = _run_tool(action=lambda _payload: raw)
 
         self.assertEqual(raw, {"input_echo": {"secret": "value"}, "items": ["ok"]})
-        self.assertEqual(_only_record(result)["result"]["input_echo"], "[REDACTED]")
+        trace = json.dumps(_only_record(result), ensure_ascii=False)
+        self.assertNotIn("input_echo", trace)
+        self.assertNotIn("secret", trace)
+        self.assertNotIn("value", trace)
 
-    def test_missing_features_names_are_preserved(self):
+    def test_missing_features_names_are_not_persisted_in_audit(self):
         result = _run_tool(action=lambda _payload: {"missing_features": ["tumor_size_cm", "afp_ng_ml"]})
 
-        self.assertEqual(_only_record(result)["result"]["missing_features"], ["tumor_size_cm", "afp_ng_ml"])
+        trace = json.dumps(_only_record(result), ensure_ascii=False)
+        self.assertNotIn("missing_features", trace)
+        self.assertNotIn("tumor_size_cm", trace)
 
-    def test_features_used_names_are_preserved(self):
+    def test_features_used_names_are_not_persisted_in_audit(self):
         result = _run_tool(action=lambda _payload: {"features_used": ["tumor_size_cm", "afp_ng_ml"]})
 
-        self.assertEqual(_only_record(result)["result"]["features_used"], ["tumor_size_cm", "afp_ng_ml"])
+        trace = json.dumps(_only_record(result), ensure_ascii=False)
+        self.assertNotIn("features_used", trace)
+        self.assertNotIn("tumor_size_cm", trace)
 
     def test_absolute_windows_path_is_redacted(self):
         result = _run_tool(action=lambda _payload: {"artifact_id": "model-v1", "message": r"C:\Users\name\model.joblib"})
 
         trace = json.dumps(_only_record(result), ensure_ascii=False)
-        self.assertIn("[REDACTED_PATH]", trace)
         self.assertNotIn(r"C:\Users\name\model.joblib", trace)
-        self.assertIn("model-v1", trace)
+        self.assertNotIn("model-v1", trace)
 
     def test_absolute_posix_path_is_redacted(self):
         result = _run_tool(action=lambda _payload: {"message": "/home/name/project/model.joblib"})
 
         trace = json.dumps(_only_record(result), ensure_ascii=False)
-        self.assertIn("[REDACTED_PATH]", trace)
         self.assertNotIn("/home/name/project/model.joblib", trace)
 
     def test_error_message_control_characters_are_removed(self):
@@ -351,22 +362,22 @@ class WorkflowPluginToolTests(unittest.TestCase):
         result = _run_tool(action=lambda _payload: value)
 
         trace = json.dumps(_only_record(result), ensure_ascii=False)
-        self.assertIn("[TRUNCATED_DEPTH]", trace)
+        self.assertNotIn("[TRUNCATED_DEPTH]", trace)
         self.assertNotIn("secret", trace)
 
     def test_large_list_is_item_limited(self):
         result = _run_tool(action=lambda _payload: {"items": list(range(60))})
 
-        items = _only_record(result)["result"]["items"]
-        self.assertEqual(len(items), 51)
-        self.assertEqual(items[-1], "[TRUNCATED_ITEMS]")
+        record = _only_record(result)
+        self.assertEqual(record["result"]["type"], "plugin_tool_output_summary")
+        self.assertIs(record["output_present"], True)
 
     def test_large_dict_is_item_limited(self):
         result = _run_tool(action=lambda _payload: {"outer": {f"k{i}": i for i in range(60)}})
 
-        outer = _only_record(result)["result"]["outer"]
-        self.assertIn("[TRUNCATED_ITEMS]", outer)
-        self.assertEqual(outer["[TRUNCATED_ITEMS]"], 10)
+        record = _only_record(result)
+        self.assertEqual(record["result"]["type"], "plugin_tool_output_summary")
+        self.assertIs(record["output_present"], True)
 
     def test_trace_does_not_store_payload(self):
         payload = {"payload": {"secret": "patient-value"}, "safe": 1}
@@ -376,7 +387,7 @@ class WorkflowPluginToolTests(unittest.TestCase):
         trace = json.dumps(_only_record(result), ensure_ascii=False)
         self.assertNotIn("patient-value", trace)
         self.assertNotIn("safe\": 1", trace)
-        self.assertEqual(_only_record(result)["result"]["input_echo"], "[REDACTED]")
+        self.assertNotIn("input_echo", trace)
 
     def test_domain_error_code_remains_available(self):
         class DomainLikeError(Exception):
@@ -550,10 +561,11 @@ class WorkflowPluginToolTests(unittest.TestCase):
         record = _only_record(result)
         self.assertEqual(record["status"], "completed")
         self.assertEqual(record["node_id"], "hcc_features")
-        self.assertFalse(record["result"]["complete"])
-        self.assertIn("missing_features", record["result"])
-        self.assertIn("radiomics_entropy", record["result"]["missing_features"])
-        self.assertEqual(record["result"]["features"], "[REDACTED]")
+        self.assertIs(record["action_executed"], True)
+        self.assertIs(record["output_present"], True)
+        trace = json.dumps(record, ensure_ascii=False)
+        self.assertNotIn("missing_features", trace)
+        self.assertNotIn("radiomics_entropy", trace)
 
     def test_workflow_module_contains_no_hcc_tool_name(self):
         workflow_source = (ROOT / "src" / "reasoning_agent_template" / "workflow.py").read_text(encoding="utf-8")
